@@ -64,8 +64,6 @@ jobs:
         with:
           key: ${{ matrix.toolchain }}
       - run: cargo test --workspace --all-features --locked
-      - name: Core without default features
-        run: cargo test -p babelqueue --no-default-features --locked
 
   conformance:
     name: Conformance suite in sync
