@@ -1,0 +1,19 @@
+[package]
+name = "babelqueue-redis"
+description = "BabelQueue Redis transport (broker-bindings section 1) for Rust."
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+babelqueue = { version = "0.1.0", path = "../babelqueue" }
+
+[lints]
+workspace = true

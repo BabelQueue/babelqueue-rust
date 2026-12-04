@@ -1,0 +1,33 @@
+# cargo-deny policy: licenses + advisories + sources (ADR-0041 D7).
+# Run: cargo deny check
+
+[graph]
+all-features = true
+
+[advisories]
+# Fail on any RustSec advisory (vulnerabilities, unmaintained, unsound, yanked).
+yanked = "deny"
+
+[licenses]
+# Permissive licenses only; the SDK itself is MIT.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

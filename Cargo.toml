@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = ["crates/babelqueue", "crates/babelqueue-redis"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# MSRV: verified with `cargo msrv --path crates/<crate> verify` (cargo-msrv 0.19.6; `find --min 1.85.0` bisected to the edition-2024 floor). Re-verify when a transport dependency lands.
+rust-version = "1.85"
+license = "MIT"
+authors = ["Muhammet Şafak"]
+repository = "https://github.com/BabelQueue/babelqueue-rust"
+homepage = "https://babelqueue.com"
+keywords = ["queue", "message", "envelope", "polyglot", "babelqueue"]
+categories = ["asynchronous", "encoding"]
+
+[workspace.dependencies]
+# Only these three may ever appear in the core (ADR-0041 D3). `preserve_order` and
+# `arbitrary_precision` must never be enabled.
+serde = { version = "1", default-features = false, features = ["std"] }
+serde_json = { version = "1", default-features = false, features = ["std", "raw_value"] }
+getrandom = "0.3"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

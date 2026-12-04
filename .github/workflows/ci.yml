@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # The conformance suite release this repo is vendored from and must report against.
+  BQ_CONFORMANCE_VERSION: "1.11.0"
+  # sha256 of that release's fetch.sh: the script runs on the runner, so it is pinned rather than
+  # trusted from a mutable tag. Bump together with BQ_CONFORMANCE_VERSION.
+  BQ_FETCH_SH_SHA256: 8bb6ba567b288fb0ac71a70fd17041b2503df119e01998d76fdad372570bf849
+
+# Third-party actions are pinned to a commit SHA (supply chain, ADR-0041 D7).
+#   actions/checkout            v7.0.1
+#   Swatinem/rust-cache         v2.9.3
+#   EmbarkStudios/cargo-deny-action v2.1.5
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install stable toolchain
+        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Docs build clean
+        run: cargo doc --workspace --no-deps --all-features --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  test:
+    name: Test (${{ matrix.toolchain }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # `msrv` resolves to the workspace `rust-version`.
+        toolchain: [ stable, msrv ]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Resolve toolchain
+        id: tc
+        run: |
+          if [ "${{ matrix.toolchain }}" = "msrv" ]; then
+            v="$(sed -n 's/^rust-version *= *"\(.*\)"/\1/p' Cargo.toml | head -n1)"
+            [ -n "$v" ] || { echo "rust-version not found in Cargo.toml" >&2; exit 1; }
+          else
+            v="${{ matrix.toolchain }}"
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Install toolchain ${{ steps.tc.outputs.version }}
+        run: rustup toolchain install "${{ steps.tc.outputs.version }}" --profile minimal && rustup default "${{ steps.tc.outputs.version }}"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          key: ${{ matrix.toolchain }}
+      - run: cargo test --workspace --all-features --locked
+      - name: Core without default features
+        run: cargo test -p babelqueue --no-default-features --locked
+
+  conformance:
+    name: Conformance suite in sync
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      # fetch.sh downloads the release asset, verifies it against the release's SHA256SUMS and,
+      # with --check, fails if the vendored copy differs. It is taken from the same pinned tag.
+      - name: Verify vendored conformance matches the pinned release
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/fetch.sh" \
+            "https://raw.githubusercontent.com/BabelQueue/conformance/v${BQ_CONFORMANCE_VERSION}/fetch.sh"
+          echo "${BQ_FETCH_SH_SHA256}  $RUNNER_TEMP/fetch.sh" | sha256sum -c -
+          bash "$RUNNER_TEMP/fetch.sh" --check "$BQ_CONFORMANCE_VERSION" testdata/conformance
+
+  deny:
+    name: Dependency policy (cargo deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
+        with:
+          command: check
+
+  ci-green:
+    name: CI green
+    runs-on: ubuntu-latest
+    needs: [lint, test, conformance, deny]
+    if: ${{ always() }}
+    steps:
+      - name: Fail if any required job did not pass
+        run: |
+          if ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}; then
+            echo "A required job failed or was cancelled."
+            exit 1
+          fi
