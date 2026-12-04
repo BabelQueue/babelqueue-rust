@@ -10,9 +10,12 @@
 //! table of every section.
 //!
 //! `results_json` runs every `core` section again, case by case, and when `BQ_CONFORMANCE_RESULTS`
-//! names a path writes the `results.json` of ADR-0032 section 2 there. It fails on any case that
-//! failed (after writing the file), on a section or case the manifest has and the run lacks, and
-//! on a file that violates `schema/results.schema.json`.
+//! names a path writes the `results.json` of ADR-0032 section 2 there, merged into the file when it
+//! already exists (a transport crate's runner writes its sections the same way, so the order of the
+//! runners does not matter). It fails on any case that failed (after writing the file), on a section
+//! or case the manifest has and the run lacks, and on a file that violates
+//! `schema/results.schema.json`. The sections of a binding whose crate ships its own runner are that
+//! runner's to run; `scripts/check-conformance-results.py` checks the merged file for all of them.
 //!
 //! Per-message fields (`meta.id`, `trace_id`, `meta.created_at`) are intrinsically unique: they are
 //! checked for presence, not for value. Key order and whitespace are not asserted.
@@ -1186,20 +1189,22 @@ section_tests! {
 enum Status {
     /// Run by a test in this file.
     Pass,
-    /// In scope for 0.1 but part of a later phase of the plan.
-    Pending(&'static str),
+    /// Run by the conformance runner of another crate of this workspace.
+    Elsewhere(&'static str),
     /// Out of this SDK's scope, with the reason.
     Skip(&'static str),
 }
 
 fn classify(section: &str) -> Option<Status> {
-    use Status::{Pass, Pending, Skip};
+    use Status::{Elsewhere, Pass, Skip};
     const BROKER: &str = "broker binding outside the Rust MVP (Redis only)";
     if core_runner(section).is_some() {
         return Some(Pass);
     }
     Some(match section {
-        "redis" | "redis_layout" | "redis_delay" => Pending("babelqueue-redis, Phase 04"),
+        "redis" | "redis_layout" | "redis_delay" => {
+            Elsewhere("crates/babelqueue-redis/tests/conformance.rs")
+        }
         "sqs" | "delay" | "version_gate_sqs" => {
             Skip("Amazon SQS binding: no Rust transport in 0.1")
         }
@@ -1231,8 +1236,8 @@ fn manifest_sections_are_all_classified() {
     for (section, info) in sections {
         match classify(section) {
             Some(Status::Pass) => println!("  pass     {section} (scope {})", info["scope"]),
-            Some(Status::Pending(why)) => {
-                println!("  pending  {section} (scope {}): {why}", info["scope"])
+            Some(Status::Elsewhere(runner)) => {
+                println!("  elsewhere {section} (scope {}): {runner}", info["scope"])
             }
             Some(Status::Skip(why)) => {
                 println!("  skip     {section} (scope {}): {why}", info["scope"])
@@ -1335,6 +1340,11 @@ fn results_json() {
             continue;
         }
         let Some(run) = core_runner(section) else {
+            // A transport crate with a conformance runner of its own runs its sections and merges
+            // them into the same results.json.
+            if scope != "core" {
+                continue;
+            }
             problems.push(format!(
                 "compliance gap: section {section:?} (scope {scope:?}) is in scope but has no runner"
             ));
@@ -1369,12 +1379,39 @@ fn results_json() {
 
     if let Ok(path) = std::env::var("BQ_CONFORMANCE_RESULTS") {
         if !path.is_empty() {
-            results
-                .write(std::path::Path::new(&path))
-                .expect("write results.json");
+            let path = std::path::Path::new(&path);
+            let mut merged = match Results::read(path) {
+                Ok(Some(mut existing)) => {
+                    // A file from another run (another pin or version) is not this run's to extend:
+                    // mixing them would leave a header and cases that no run produced.
+                    assert!(
+                        existing.sdk == results.sdk
+                            && existing.version == results.version
+                            && existing.conformance_version == results.conformance_version,
+                        "{} was written by another run ({} {} against {}); use a fresh path or delete it",
+                        path.display(),
+                        existing.sdk,
+                        existing.version,
+                        existing.conformance_version
+                    );
+                    // The sections this run owns are replaced whole, so a case a later suite no
+                    // longer has does not linger.
+                    for section in results.sections.keys() {
+                        existing.sections.remove(section);
+                    }
+                    existing.generated_at.clone_from(&results.generated_at);
+                    existing
+                }
+                Ok(None) => results.clone(),
+                Err(e) => panic!("read {}: {e}", path.display()),
+            };
+            merged.merge(results.clone());
+            merged.write(path).expect("write results.json");
+            let results = &merged;
             let cases: usize = results.sections.values().map(|s| s.len()).sum();
             println!(
-                "wrote {path}: {} sections, {cases} cases, bindings {:?}",
+                "wrote {}: {} sections, {cases} cases, bindings {:?}",
+                path.display(),
                 results.sections.len(),
                 results.bindings
             );
