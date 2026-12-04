@@ -297,7 +297,7 @@ fn write_opt_str(out: &mut Vec<u8>, s: Option<&str>) -> Result<(), EncodeError> 
     }
 }
 
-fn write_dead_letter(out: &mut Vec<u8>, dl: &DeadLetter) -> Result<(), EncodeError> {
+pub(crate) fn write_dead_letter(out: &mut Vec<u8>, dl: &DeadLetter) -> Result<(), EncodeError> {
     out.extend_from_slice(b"{\"reason\":");
     write_str(out, &dl.reason)?;
     out.extend_from_slice(b",\"error\":");
