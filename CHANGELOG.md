@@ -9,7 +9,7 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-12-05
 
 First release: the `babelqueue` core and the `babelqueue-redis` transport. The wire envelope is
 `schema_version: 1`; the conformance suite is pinned to 1.12.0 (`results.json` is attached to the
