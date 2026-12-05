@@ -10,9 +10,47 @@
 
 The full standard is documented at **[babelqueue.com](https://babelqueue.com)**.
 
-> **Status: work in progress, not yet published.** This repository currently holds the
-> workspace skeleton, CI and the vendored conformance suite. The codec, the runtime and the
-> Redis transport land next; the first release is `0.1.0`.
+## Install
+
+```bash
+cargo add babelqueue babelqueue-redis serde_json
+cargo add tokio --features macros,rt-multi-thread
+```
+
+`babelqueue` is the runtime-free core (envelope codec, `App`, in-memory transport);
+`babelqueue-redis` adds the Redis transport and needs `tokio`. Use `babelqueue` alone to read and
+write envelopes, or to plug in your own `Transport`.
+
+## Quick start
+
+```rust
+use babelqueue::{App, HandlerError};
+use babelqueue_redis::RedisTransport;
+use serde_json::{Value, json};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let transport = RedisTransport::connect("redis://localhost:6379/0").await?;
+    let mut app = App::new(transport).queue("orders");
+
+    // Identity is the URN, never a class name: a Laravel, Python or Go producer sends the same one.
+    app.handle("urn:babel:orders:created", |env, _delivery| async move {
+        let data: Value = env.data().map_err(|e| HandlerError::msg(e.to_string()))?;
+        println!("order {} (produced by {})", data["order_id"], env.meta().lang());
+        Ok(())
+    });
+
+    app.publish("urn:babel:orders:created", &json!({ "order_id": 1042 })).await?;
+    app.drain("orders", 0).await?; // or `app.run(shutdown)` for a long-running worker
+    Ok(())
+}
+```
+
+The Redis transport defaults to the Laravel-compatible zset layout (`queues:<name>`), so a Laravel
+`babelqueue-redis` connection and the other SDKs' Redis transports share the queue; the legacy
+reliable-queue layout is `Options::layout(Layout::Legacy)`. The `redis-orders` example in
+[babelqueue-examples](https://github.com/BabelQueue/babelqueue-examples) runs a PHP (Laravel
+layout) producer against a Rust consumer.
 
 ## Workspace
 

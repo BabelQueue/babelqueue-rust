@@ -4,7 +4,9 @@ description = "BabelQueue Redis transport (broker-bindings section 1) for Rust."
 readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# The `redis` crate sets this floor (1.88), above the core's 1.85. Re-verify with `cargo msrv`
+# whenever a dependency changes; an MSRV bump is a MINOR (ADR-0041 decision 7).
+rust-version = "1.88"
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -12,8 +14,21 @@ homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = []
+# TLS for `rediss://` URLs, through rustls (no C toolchain).
+tls-rustls = ["redis/tokio-rustls-comp"]
+
 [dependencies]
 babelqueue = { version = "0.1.0", path = "../babelqueue" }
+getrandom.workspace = true
+serde_json.workspace = true
+redis = { version = "1.8", default-features = false, features = ["tokio-comp", "connection-manager", "script"] }
+tokio = { version = "1", default-features = false, features = ["time"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "time", "sync"] }
 
 [lints]
 workspace = true

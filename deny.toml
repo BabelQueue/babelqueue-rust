@@ -19,6 +19,8 @@ allow = [
     "ISC",
     "Unicode-3.0",
     "Zlib",
+    # Boost Software License: OSI approved and permissive; `xxhash-rust`, a dependency of `redis`.
+    "BSL-1.0",
 ]
 confidence-threshold = 0.9
 
