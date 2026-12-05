@@ -239,6 +239,8 @@ impl Cleanup {
             keys.extend([legacy.ready, legacy.processing, legacy.deadlines]);
             keys.extend([zset.ready, zset.delayed, zset.reserved, zset.notify]);
         }
+        // The legacy layout's DLQ has no notify list, but the dlq_key blocks assert it stays absent.
+        keys.push(format!("{queue}.dlq:notify"));
         Self { conn, keys }
     }
 
@@ -284,6 +286,24 @@ impl CaseRun {
         match self.layout {
             Layout::Legacy => self.queue.clone(),
             _ => zset_keys("queues:", &self.queue).ready,
+        }
+    }
+
+    /// The default DLQ list of the case's layout (ADR-0043).
+    fn dlq_key(&self) -> String {
+        let dlq = format!("{}.dlq", self.queue);
+        match self.layout {
+            Layout::Legacy => dlq,
+            _ => zset_keys("queues:", &dlq).ready,
+        }
+    }
+
+    /// The DLQ key the other layout would use; it must stay empty.
+    fn other_layout_dlq_key(&self) -> String {
+        let dlq = format!("{}.dlq", self.queue);
+        match self.layout {
+            Layout::Legacy => zset_keys("queues:", &dlq).ready,
+            _ => dlq,
         }
     }
 
@@ -485,6 +505,7 @@ impl CaseRun {
                 }
                 "dead_letter" => {
                     let delivery = self.reservation(&label, step)?;
+                    // The App's DEFAULT DLQ name (ADR-0043); no explicit DLQ queue or key is configured.
                     let dlq = format!("{queue}.dlq");
                     let body = delivery.body.clone();
                     self.transport
@@ -576,10 +597,24 @@ impl CaseRun {
                     self.fail(label, format!("ready_count = {n}, want {want}"));
                 }
             }
+            // The default DLQ (ADR-0043): in the zset layout `<queue>.dlq` is an ordinary queue
+            // (`queues:<queue>.dlq` plus a notify token); in the legacy layout the bare `<queue>.dlq`.
             "dlq_count" => {
-                let n = self.llen(&format!("{}.dlq", self.queue)).await;
+                let n = self.llen(&self.dlq_key()).await;
                 if want.as_i64() != Some(n) {
                     self.fail(label, format!("dlq_count = {n}, want {want}"));
+                }
+            }
+            "dlq_notify_count" => {
+                let n = self.llen(&format!("{}:notify", self.dlq_key())).await;
+                if want.as_i64() != Some(n) {
+                    self.fail(label, format!("dlq_notify_count = {n}, want {want}"));
+                }
+            }
+            "other_layout_dlq_count" => {
+                let n = self.llen(&self.other_layout_dlq_key()).await;
+                if want.as_i64() != Some(n) {
+                    self.fail(label, format!("other_layout_dlq_count = {n}, want {want}"));
                 }
             }
             "delayed" => {

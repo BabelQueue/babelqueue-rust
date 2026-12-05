@@ -13,7 +13,8 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 First release: the `babelqueue` core and the `babelqueue-redis` transport. The wire envelope is
 `schema_version: 1`; the conformance suite is pinned to 1.12.0 (`results.json` is attached to the
-GitHub release). The date is set when the tag is pushed.
+GitHub release), including the `redis_layout.dlq_key` and `legacy_dlq_key` blocks (ADR-0043), asserted by the Redis runner.
+The date is set when the tag is pushed.
 
 ### Added
 
