@@ -51,9 +51,10 @@ enum Handle {
 ///   deadline members (legacy). Delivery is at-least-once: a reservation that is not acknowledged
 ///   returns after `retry_after` and counts as an attempt (zset).
 /// * **Poison** is classified here, where the bytes are still raw: a body that is not valid UTF-8,
-///   that the reserve script could not decode, or that the codec rejects (including an identity-less
-///   one) comes back as a [`Delivery`] with [`Delivery::poison`] set, and the `App` dead-letters its
-///   exact bytes instead of handing it to a handler.
+///   that the reserve script could not decode, that the codec rejects (including an identity-less
+///   one) or that carries an unsupported `meta.schema_version` comes back as a [`Delivery`] with
+///   [`Delivery::poison`] set, and the `App` dead-letters its exact bytes instead of handing it to
+///   a handler.
 /// * **Bodies are bytes**, never `String`: invalid UTF-8 is never repaired.
 /// * **Connection**: commands run on a [`ConnectionManager`], which reconnects after a dropped
 ///   connection; the operation that met the outage returns an error, the next one reconnects. A
@@ -642,7 +643,9 @@ fn zset_delivery(queue: &str, job: Vec<u8>, reserved: Vec<u8>) -> Delivery {
 ///   (section 1.1 "Invalid UTF-8");
 /// * the script accepted the head but the codec rejects it (cjson is more lenient: a string
 ///   `meta`, a fractional `attempts`), so no handler or retry could ever use it;
-/// * an identity-less body, with neither a valid `job` nor a valid `urn` (ADR-0036 decision 4).
+/// * an identity-less body, with neither a valid `job` nor a valid `urn` (ADR-0036 decision 4);
+/// * a body whose `meta.schema_version` is not the supported one (message-envelope section 8
+///   rule 2, error-handling section 7).
 fn classify_zset(job: &[u8], reserved: &[u8]) -> (bool, u64) {
     if job == reserved
         || std::str::from_utf8(job).is_err()
@@ -651,9 +654,19 @@ fn classify_zset(job: &[u8], reserved: &[u8]) -> (bool, u64) {
         return (true, 1);
     }
     match decode(job) {
-        Ok(decoded) => (false, decoded.envelope().attempts().saturating_add(1)),
+        Ok(decoded) => (
+            !schema_version_supported(decoded.envelope()),
+            decoded.envelope().attempts().saturating_add(1),
+        ),
         Err(_) => (true, lenient_attempts(job).saturating_add(1)),
     }
+}
+
+/// Whether the envelope's `meta.schema_version` is the supported one. The codec reads an absent or
+/// `null` member as 0, which is as unsupported as an explicit `2`: error-handling section 7 makes
+/// such a body poison, dead-lettered on Redis in every configuration.
+fn schema_version_supported(envelope: &babelqueue::Envelope) -> bool {
+    envelope.meta().schema_version() == i64::from(babelqueue::SCHEMA_VERSION)
 }
 
 /// The `attempts` member of a body the codec rejected, as far as it can be read; 0 otherwise.
@@ -676,7 +689,7 @@ fn legacy_delivery(queue: &str, raw: Vec<u8>, token: String) -> Delivery {
             .with_handle(Handle::Legacy { raw, token });
     }
     let (body, headers) = unframe(&raw);
-    let poison = decode(&body).is_err();
+    let poison = decode(&body).map_or(true, |d| !schema_version_supported(d.envelope()));
     Delivery::new(queue, body)
         .with_headers(headers)
         .with_poison(poison)
@@ -748,6 +761,31 @@ mod tests {
         let (poison, count) = classify_zset(br#"{"meta":"x","attempts":4}"#, b"{}");
         assert!(poison);
         assert_eq!(count, 5);
+    }
+
+    #[test]
+    fn an_explicit_unsupported_schema_version_is_poison_and_keeps_its_attempts() {
+        let text = std::str::from_utf8(ENVELOPE).unwrap();
+        let body = text
+            .replacen("\"schema_version\":1", "\"schema_version\":2", 1)
+            .into_bytes();
+        assert_ne!(body, ENVELOPE);
+        let (poison, count) = classify_zset(&body, b"{}");
+        assert!(poison);
+        assert_eq!(count, 3);
+        assert!(legacy_delivery("q", body, "t".repeat(32)).poison);
+    }
+
+    #[test]
+    fn a_missing_or_null_schema_version_is_poison_too() {
+        for body in [
+            br#"{"job":"urn:acme:a","trace_id":"t","data":{},"meta":{"id":"i"},"attempts":0}"#.as_slice(),
+            br#"{"job":"urn:acme:a","trace_id":"t","data":{},"meta":{"schema_version":null},"attempts":0}"#,
+            br#"{"job":"urn:acme:a","trace_id":"t","data":{},"attempts":0}"#,
+        ] {
+            assert!(classify_zset(body, b"{}").0, "{}", String::from_utf8_lossy(body));
+            assert!(legacy_delivery("q", body.to_vec(), "t".repeat(32)).poison);
+        }
     }
 
     #[test]

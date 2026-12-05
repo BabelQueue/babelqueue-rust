@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
+use crate::SCHEMA_VERSION;
 use crate::backoff::Backoff;
 use crate::codec::decode::decode;
 use crate::codec::encode::{MakeOptions, make};
@@ -630,10 +631,11 @@ impl<T: Transport> App<T> {
         // A delivery the transport classified as poison is dead-lettered with its body untouched,
         // whatever decode would make of it: no handler and no retry may run for it.
         if delivery.poison {
-            let cause = decode(&delivery.body)
-                .err()
-                .filter(|e| !e.is_no_identity())
-                .map(|e| decode_cause(&e));
+            let cause = match decode(&delivery.body) {
+                Ok(decoded) => unsupported_schema_cause(decoded.envelope()),
+                Err(e) if e.is_no_identity() => None,
+                Err(e) => Some(decode_cause(&e)),
+            };
             self.settle_raw_poison(&delivery, cause.as_ref()).await;
             return;
         }
@@ -667,6 +669,13 @@ impl<T: Transport> App<T> {
                 return;
             }
         };
+        // message-envelope.md section 8 rule 2 / error-handling.md section 7: an envelope whose
+        // `meta.schema_version` this SDK does not support is poison. No handler runs for it and a
+        // retry cannot change the verdict.
+        if let Some(cause) = unsupported_schema_cause(&env) {
+            self.route_poison(&delivery, cause).await;
+            return;
+        }
         // The broker's own delivery count is a floor for attempts: an in-place release does not
         // rewrite the body, so without it such a message would never reach `max_attempts`.
         let native = delivery.delivery_count.saturating_sub(1);
@@ -1017,6 +1026,18 @@ fn is_ready<F: Future<Output = ()>>(future: Pin<&mut F>) -> bool {
 
 fn decode_cause(error: &DecodeError) -> FailureCause {
     FailureCause::new(error.to_string(), "babelqueue::DecodeError")
+}
+
+/// The poison cause of an envelope whose `meta.schema_version` is not [`SCHEMA_VERSION`] (an absent
+/// or `null` version reads as 0 and is unsupported too); `None` when the version is supported.
+fn unsupported_schema_cause(env: &Envelope) -> Option<FailureCause> {
+    let version = env.meta().schema_version();
+    (version != i64::from(SCHEMA_VERSION)).then(|| {
+        FailureCause::new(
+            format!("babelqueue: unsupported meta.schema_version {version}"),
+            "babelqueue::UnsupportedSchemaVersion",
+        )
+    })
 }
 
 fn unknown_urn_cause(urn: &str) -> FailureCause {

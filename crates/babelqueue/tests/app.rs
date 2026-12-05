@@ -626,6 +626,70 @@ fn poison_bodies_are_dead_lettered_with_their_bytes_and_never_retried() {
     }
 }
 
+fn versioned_body(schema_version: &str) -> Vec<u8> {
+    format!(
+        r#"{{"job":"{URN}","trace_id":"t","data":{{"a":1}},"meta":{{"id":"v-1","queue":"orders","lang":"php","schema_version":{schema_version},"created_at":1}},"attempts":0}}"#
+    )
+    .into_bytes()
+}
+
+#[test]
+fn an_unsupported_schema_version_is_poison_and_never_reaches_a_handler() {
+    // message-envelope.md section 8 rule 2, error-handling.md section 7: 2, 0 and null are all
+    // unsupported; the DLQ record is the original object plus a `dead_letter` block.
+    for version in ["2", "0", "null"] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut app = memory_app().dead_letter(true);
+        app.handle(URN, counting_handler(&hits));
+        let body = versioned_body(version);
+        block_on(app.transport().publish("orders", &body)).unwrap();
+        assert_eq!(block_on(app.drain("orders", 0)).unwrap(), 1, "{version}");
+        assert_eq!(hits.load(SeqCst), 0, "{version}: no handler call");
+        assert_eq!(app.transport().size("orders"), 0, "{version}");
+        let dlq = app.transport().bodies("orders.dlq");
+        assert_eq!(dlq.len(), 1, "{version}");
+        let record = parse(&dlq[0]);
+        assert_eq!(record["job"], URN, "{version}");
+        assert_eq!(record["data"], json!({"a": 1}), "{version}");
+        assert_eq!(record["dead_letter"]["reason"], "poison", "{version}");
+        assert!(
+            record["dead_letter"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("schema_version"),
+            "{version}"
+        );
+    }
+}
+
+#[test]
+fn an_unsupported_schema_version_is_never_handled_with_the_dead_letter_queue_off() {
+    for app in [
+        memory_app().dead_letter(false),
+        memory_app()
+            .dead_letter(true)
+            .unknown_urn_strategy(UnknownUrnStrategy::Delete),
+    ] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let mut app = app;
+        app.handle(URN, counting_handler(&hits));
+        block_on(app.transport().publish("orders", &versioned_body("2"))).unwrap();
+        block_on(app.drain("orders", 0)).unwrap();
+        assert_eq!(hits.load(SeqCst), 0);
+    }
+}
+
+#[test]
+fn a_supported_schema_version_still_reaches_the_handler() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mut app = memory_app().dead_letter(true);
+    app.handle(URN, counting_handler(&hits));
+    block_on(app.transport().publish("orders", &versioned_body("1"))).unwrap();
+    block_on(app.drain("orders", 0)).unwrap();
+    assert_eq!(hits.load(SeqCst), 1);
+    assert_eq!(app.transport().size("orders.dlq"), 0);
+}
+
 #[test]
 fn an_object_without_identity_is_poison_and_spliced() {
     let app = memory_app().dead_letter(true);

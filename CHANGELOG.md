@@ -12,7 +12,7 @@ The envelope wire format is versioned separately by `meta.schema_version`
 ## [0.1.0] - Unreleased
 
 First release: the `babelqueue` core and the `babelqueue-redis` transport. The wire envelope is
-`schema_version: 1`; the conformance suite is pinned to 1.11.0 (`results.json` is attached to the
+`schema_version: 1`; the conformance suite is pinned to 1.12.0 (`results.json` is attached to the
 GitHub release). The date is set when the tag is pushed.
 
 ### Added

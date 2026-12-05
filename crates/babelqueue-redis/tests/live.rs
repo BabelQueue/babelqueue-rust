@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use babelqueue::{App, HandlerError, Transport};
+use babelqueue::{App, HandlerError, Transport, UnknownUrnStrategy};
 use babelqueue_redis::{Layout, Options, RedisTransport, legacy_keys, zset_keys};
 use redis::aio::MultiplexedConnection;
 use serde_json::{Value, json};
@@ -461,6 +461,94 @@ async fn invalid_utf8_is_dead_lettered_as_base64_poison_and_never_handled() {
         );
         assert_eq!(llen(&mut admin, &l.processing).await, 0, "{name}");
         del(&mut admin, &queue).await;
+    }
+}
+
+/// Bodies whose `meta.schema_version` is not `1`: explicit, missing, `null`, and no `meta` at all.
+const UNSUPPORTED_VERSION_BODIES: [(&str, &str); 4] = [
+    (
+        "v2",
+        r#"{"job":"urn:babel:t:ok","trace_id":"trace-v2","data":{"a":1},"meta":{"id":"v2-1","queue":"q","lang":"php","schema_version":2,"created_at":1796400000000},"attempts":0}"#,
+    ),
+    (
+        "no-version",
+        r#"{"job":"urn:babel:t:ok","trace_id":"trace-v2","data":{"a":1},"meta":{"id":"v2-1","queue":"q","lang":"php","created_at":1796400000000},"attempts":0}"#,
+    ),
+    (
+        "null-version",
+        r#"{"job":"urn:babel:t:ok","trace_id":"trace-v2","data":{"a":1},"meta":{"id":"v2-1","queue":"q","lang":"php","schema_version":null,"created_at":1796400000000},"attempts":0}"#,
+    ),
+    (
+        "no-meta",
+        r#"{"job":"urn:babel:t:ok","trace_id":"trace-v2","data":{"a":1},"attempts":0}"#,
+    ),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsupported_schema_version_is_dead_lettered_in_every_configuration_and_never_handled() {
+    live!(admin, _guard);
+    for (name, layout) in LAYOUTS {
+        for (kind, body) in UNSUPPORTED_VERSION_BODIES {
+            // Redis poison is unconditional (error-handling section 7): neither the DLQ switch nor
+            // the unknown-URN strategy matters.
+            for (dead_letter, strategy) in [
+                (true, UnknownUrnStrategy::Fail),
+                (false, UnknownUrnStrategy::Fail),
+                (true, UnknownUrnStrategy::Delete),
+                (false, UnknownUrnStrategy::Delete),
+            ] {
+                let queue = unique(name);
+                del(&mut admin, &queue).await;
+                let key = match layout {
+                    Layout::Legacy => queue.clone(),
+                    _ => zset_keys("queues:", &queue).ready,
+                };
+                redis::cmd("RPUSH")
+                    .arg(&key)
+                    .arg(body.as_bytes())
+                    .query_async::<()>(&mut admin)
+                    .await
+                    .expect("RPUSH");
+                if layout == Layout::Zset {
+                    let notify = zset_keys("queues:", &queue).notify;
+                    redis::cmd("RPUSH")
+                        .arg(notify)
+                        .arg(1)
+                        .query_async::<()>(&mut admin)
+                        .await
+                        .expect("RPUSH");
+                }
+
+                let mut app = App::new(transport(layout, Options::new()).await)
+                    .queue(queue.clone())
+                    .dead_letter(dead_letter)
+                    .unknown_urn_strategy(strategy)
+                    .poll_timeout(Duration::from_millis(200))
+                    .with_dead_letter_settler();
+                let handled = Arc::new(AtomicUsize::new(0));
+                let h = Arc::clone(&handled);
+                app.handle("urn:babel:t:ok", move |_env, _delivery| {
+                    let h = Arc::clone(&h);
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                });
+                app.drain(&queue, 0).await.expect("drain");
+                let tag = format!("{name} {kind} dead_letter={dead_letter} {strategy:?}");
+                assert_eq!(handled.load(Ordering::SeqCst), 0, "{tag}: no handler call");
+
+                let record = dead_letter_record(&mut admin, layout, &queue).await;
+                assert_eq!(record["job"], "urn:babel:t:ok", "{tag}");
+                assert_eq!(record["data"], json!({"a": 1}), "{tag}: bytes untouched");
+                assert_eq!(record["dead_letter"]["reason"], "poison", "{tag}");
+                let z = zset_keys("queues:", &queue);
+                let l = legacy_keys(&queue);
+                assert_eq!(zcard(&mut admin, &z.reserved).await, 0, "{tag}");
+                assert_eq!(llen(&mut admin, &l.processing).await, 0, "{tag}");
+                del(&mut admin, &queue).await;
+            }
+        }
     }
 }
 
