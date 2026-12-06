@@ -3,7 +3,9 @@
 //!
 //! Routing is by URN; the wire format is the canonical envelope (the same codec the other SDKs
 //! use). Retry uses the top-level `attempts` counter; failures past
-//! [`App::max_attempts`] go to a dead-letter queue when [`App::dead_letter`] is on.
+//! [`App::max_attempts`] go to a dead-letter queue when [`App::dead_letter`] is on. With dead-lettering
+//! off the runtime drops what it cannot keep and says so: every such terminal drop reaches
+//! [`App::on_terminal_drop`] (ADR-0044), or stderr when no hook is set.
 //!
 //! The runtime is not tied to an executor. It never sleeps: waiting is the transport's job
 //! ([`Transport::pop`]'s timeout, the delay of [`Releaser::release`]), and shutdown is a future the
@@ -173,7 +175,9 @@ pub enum UnknownUrnStrategy {
     /// Return it to the queue (after [`App::unknown_urn_release_delay`] on a [`Releaser`]) so a
     /// worker that has a handler can take it.
     Release,
-    /// Write it to the dead-letter queue at once, with reason `unknown_urn`.
+    /// Write it to the dead-letter queue at once, with reason `unknown_urn`. With dead-lettering
+    /// off ([`App::dead_letter`]) nothing is ever written: the message is acknowledged and dropped
+    /// with a warning (a terminal drop, reason `dead_letter_disabled`, ADR-0044).
     DeadLetter,
 }
 
@@ -220,9 +224,73 @@ pub struct DeadLetterEvent {
     pub reason: Option<String>,
 }
 
+/// Why the runtime ended a message itself with the dead-letter queue off (ADR-0044 decision 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TerminalDropReason {
+    /// A handler failure (or a poison body on a bounded retry path) reached the attempt cap.
+    Exhausted,
+    /// An unknown URN under [`UnknownUrnStrategy::Fail`] reached the attempt cap.
+    UnknownUrn,
+    /// The runtime was to dead-letter the message ([`UnknownUrnStrategy::DeadLetter`], a version-gated
+    /// delivery) but dead-lettering is off.
+    DeadLetterDisabled,
+}
+
+impl TerminalDropReason {
+    /// The `reason` log field: `exhausted`, `unknown_urn` or `dead_letter_disabled`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exhausted => "exhausted",
+            Self::UnknownUrn => "unknown_urn",
+            Self::DeadLetterDisabled => "dead_letter_disabled",
+        }
+    }
+}
+
+/// One terminal drop: the runtime itself acknowledged a message that was not handled and is kept
+/// nowhere, because dead-lettering is off (ADR-0044 decision 1). Reported to
+/// [`App::on_terminal_drop`] exactly once per drop.
+///
+/// Its [`Display`](fmt::Display) form is the warning record: `reason=… meta_id=… trace_id=…
+/// queue=…`, then `attempts=…` when the counted attempts are known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TerminalDropEvent {
+    /// Why the message was dropped.
+    pub reason: TerminalDropReason,
+    /// The envelope's `meta.id`; empty when the body is not an envelope.
+    pub meta_id: String,
+    /// The envelope's `trace_id`; empty when the body is not an envelope.
+    pub trace_id: String,
+    /// The queue the delivery came from.
+    pub queue: String,
+    /// The counted attempts (ADR-0036 decision 8) when known.
+    pub attempts: Option<u64>,
+}
+
+impl fmt::Display for TerminalDropEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "terminal drop: reason={} meta_id={} trace_id={} queue={}",
+            self.reason.as_str(),
+            self.meta_id,
+            self.trace_id,
+            self.queue
+        )?;
+        match self.attempts {
+            Some(attempts) => write!(f, " attempts={attempts}"),
+            None => Ok(()),
+        }
+    }
+}
+
 type ErrorHook = Arc<dyn Fn(&Delivery, &(dyn Error + 'static)) + Send + Sync>;
 type WarningHook = Arc<dyn Fn(&Delivery, &str) + Send + Sync>;
 type DeadLetterHook = Arc<dyn Fn(&DeadLetterEvent) + Send + Sync>;
+type TerminalDropHook = Arc<dyn Fn(&TerminalDropEvent) + Send + Sync>;
 
 #[derive(Default)]
 struct Hooks {
@@ -231,6 +299,24 @@ struct Hooks {
     dead_letter_error: Option<ErrorHook>,
     warning: Option<WarningHook>,
     dead_letter: Option<DeadLetterHook>,
+    terminal_drop: Option<TerminalDropHook>,
+}
+
+/// `(meta.id, trace_id)` of an envelope, for the terminal-drop record.
+fn envelope_identity(env: &Envelope) -> (String, String) {
+    (env.meta().id().to_owned(), env.trace_id().to_owned())
+}
+
+/// `(meta.id, trace_id)` of a raw body when it still decodes to an envelope (a partial decode
+/// counts), empty strings otherwise: a body that is not an envelope has no identity to log.
+fn body_identity(body: &[u8]) -> (String, String) {
+    match decode(body) {
+        Ok(decoded) => envelope_identity(decoded.envelope()),
+        Err(e) => e
+            .partial()
+            .map(|partial| envelope_identity(partial.envelope()))
+            .unwrap_or_default(),
+    }
 }
 
 /// Runs a user hook, discarding a panic so a misbehaving hook never changes how the message is
@@ -257,6 +343,7 @@ type DeadLetterFn<T> =
 struct Capabilities<T> {
     publish_with_headers: Option<PublishHeadersFn<T>>,
     release: Option<ReleaseFn<T>>,
+    release_for_retry: Option<ReleaseFn<T>>,
     dead_letter: Option<DeadLetterFn<T>>,
 }
 
@@ -265,6 +352,7 @@ impl<T> Default for Capabilities<T> {
         Self {
             publish_with_headers: None,
             release: None,
+            release_for_retry: None,
             dead_letter: None,
         }
     }
@@ -285,6 +373,14 @@ fn release_via<'a, T: Releaser>(
     delay: Duration,
 ) -> BoxFuture<'a, Result<(), ReleaseError>> {
     Box::pin(transport.release(delivery, delay))
+}
+
+fn release_for_retry_via<'a, T: Releaser>(
+    transport: &'a T,
+    delivery: &'a Delivery,
+    delay: Duration,
+) -> BoxFuture<'a, Result<(), ReleaseError>> {
+    Box::pin(transport.release_for_retry(delivery, delay))
 }
 
 fn dead_letter_via<'a, T: DeadLetterSettler>(
@@ -382,7 +478,9 @@ impl<T: Transport> App<T> {
         self
     }
 
-    /// Turns on routing of exhausted and failed messages to a dead-letter queue.
+    /// Turns on routing of exhausted and failed messages to a dead-letter queue. Off (the default),
+    /// nothing is ever written to one: what cannot be kept is dropped with a warning
+    /// ([`App::on_terminal_drop`]).
     #[must_use]
     pub fn dead_letter(mut self, enabled: bool) -> Self {
         self.dead_letter = enabled;
@@ -472,6 +570,22 @@ impl<T: Transport> App<T> {
         hook: impl Fn(&DeadLetterEvent) + Send + Sync + 'static,
     ) -> Self {
         self.hooks.dead_letter = Some(Arc::new(hook));
+        self
+    }
+
+    /// Observes each terminal drop (ADR-0044): a message the runtime acknowledged although it was
+    /// not handled, because dead-lettering is off ([`App::dead_letter`]) and the retries are used up
+    /// or the strategy was to dead-letter it. It is the warning log of the contract: the core has
+    /// no logger, so the hook is where a service writes it. Without a hook the runtime writes the
+    /// event (`babelqueue: ` plus its [`Display`](fmt::Display) form) to standard error, so a drop is
+    /// never silent. A message dropped by [`UnknownUrnStrategy::Delete`] is the operator's choice and
+    /// is not reported.
+    #[must_use]
+    pub fn on_terminal_drop(
+        mut self,
+        hook: impl Fn(&TerminalDropEvent) + Send + Sync + 'static,
+    ) -> Self {
+        self.hooks.terminal_drop = Some(Arc::new(hook));
         self
     }
 
@@ -617,6 +731,14 @@ impl<T: Transport> App<T> {
         Ok(processed)
     }
 
+    /// Runs one already-reserved `delivery` through the consumer path: decode, route by URN, handler,
+    /// then ack, retry, dead-letter or terminal drop. [`App::consume`] and [`App::drain`] do exactly
+    /// this for each message they pop; call it when a caller owns the polling (a custom loop, a
+    /// test that reserves on the transport itself).
+    pub async fn process(&self, delivery: Delivery) {
+        self.dispatch(delivery).await;
+    }
+
     async fn dispatch(&self, delivery: Delivery) {
         // A version-gated delivery can never be handled by any registered handler and a retry cannot
         // change that: it is dead-lettered directly, before the body is decoded.
@@ -742,21 +864,67 @@ impl<T: Transport> App<T> {
     /// ever be registered for it, so only the unknown-URN strategies that make sense apply: with
     /// dead-lettering on (and not [`UnknownUrnStrategy::Delete`]) it is never retried (a retry could
     /// only re-publish a body that cannot be re-encoded) and is written to the DLQ with its original
-    /// bytes preserved; `Delete` drops it. With dead-lettering off there is nowhere to put it: it is
-    /// released in place while the broker's delivery count stays under `max_attempts` (on a
-    /// [`Releaser`]), then dropped.
+    /// bytes preserved; `Delete` drops it. With dead-lettering off there is nowhere to put it (not
+    /// even under [`UnknownUrnStrategy::DeadLetter`], which then drops with a warning, ADR-0044): it
+    /// is released in place while the broker's delivery count stays under `max_attempts` (on a
+    /// [`Releaser`]), then dropped with a warning.
     async fn route_poison(&self, delivery: &Delivery, cause: FailureCause) {
         if self.unknown_urn == UnknownUrnStrategy::Delete {
             self.ack(delivery).await;
             return;
         }
-        if self.dead_letter || self.unknown_urn == UnknownUrnStrategy::DeadLetter {
+        if self.dead_letter {
             self.settle_raw_poison(delivery, Some(&cause)).await;
             return;
         }
-        let seen = delivery.delivery_count.max(1);
-        if seen < self.max_attempts && self.release(delivery, self.backoff.delay(seen)).await {
+        let (meta_id, trace_id) = body_identity(&delivery.body);
+        let counted = (delivery.delivery_count > 0).then_some(delivery.delivery_count);
+        if self.unknown_urn == UnknownUrnStrategy::DeadLetter {
+            self.terminal_drop(
+                delivery,
+                TerminalDropReason::DeadLetterDisabled,
+                (meta_id, trace_id),
+                counted,
+            )
+            .await;
             return;
+        }
+        let seen = delivery.delivery_count.max(1);
+        if seen < self.max_attempts
+            && self
+                .release_for_retry(delivery, self.backoff.delay(seen))
+                .await
+        {
+            return;
+        }
+        self.terminal_drop(
+            delivery,
+            TerminalDropReason::Exhausted,
+            (meta_id, trace_id),
+            counted,
+        )
+        .await;
+    }
+
+    /// Ends `delivery` for good with dead-lettering off: one warning (the [`App::on_terminal_drop`]
+    /// hook, else standard error), then the ack that removes it from the queue.
+    async fn terminal_drop(
+        &self,
+        delivery: &Delivery,
+        reason: TerminalDropReason,
+        (meta_id, trace_id): (String, String),
+        attempts: Option<u64>,
+    ) {
+        let event = TerminalDropEvent {
+            reason,
+            meta_id,
+            trace_id,
+            queue: delivery.queue.clone(),
+            attempts,
+        };
+        match &self.hooks.terminal_drop {
+            Some(hook) => guarded(|| hook(&event)),
+            None => eprintln!("babelqueue: {event}"),
         }
         self.ack(delivery).await;
     }
@@ -778,15 +946,24 @@ impl<T: Transport> App<T> {
 
     /// Settles a version-gated delivery without retrying it and without ever running a handler: it
     /// is acknowledged (dropped) under [`UnknownUrnStrategy::Delete`], dead-lettered when
-    /// dead-lettering is on (or under [`UnknownUrnStrategy::DeadLetter`]) and otherwise
-    /// acknowledged (dropped). The DLQ record is the raw body, byte-identical to the incoming one:
+    /// dead-lettering is on and otherwise acknowledged and dropped with a warning (ADR-0044
+    /// decision 4: nothing is ever written with dead-lettering off, whatever the strategy). The DLQ
+    /// record is the raw body, byte-identical to the incoming one:
     /// an unknown schema is never best-effort parsed or re-encoded, so no `dead_letter` block is
     /// added.
     async fn settle_version_gated(&self, delivery: &Delivery) {
-        if self.unknown_urn == UnknownUrnStrategy::Delete
-            || (!self.dead_letter && self.unknown_urn != UnknownUrnStrategy::DeadLetter)
-        {
+        if self.unknown_urn == UnknownUrnStrategy::Delete {
             self.ack(delivery).await;
+            return;
+        }
+        if !self.dead_letter {
+            self.terminal_drop(
+                delivery,
+                TerminalDropReason::DeadLetterDisabled,
+                body_identity(&delivery.body),
+                None,
+            )
+            .await;
             return;
         }
         match self
@@ -814,11 +991,23 @@ impl<T: Transport> App<T> {
                     Err(e) => self.leave_republish_unsettled(delivery, &e),
                 }
             }
-            // The immediate dead-letter carries no cause (`error` and `exception` are `null`), like the
+            // The immediate dead-letter (dead-lettering on) carries no cause (`error` and `exception` are `null`), like the
             // Go and Python SDKs; only the retry path (`fail`) records one.
             UnknownUrnStrategy::DeadLetter => {
-                self.dead_letter_message(delivery, env, "unknown_urn", None)
+                if self.dead_letter {
+                    self.dead_letter_message(delivery, env, "unknown_urn", None)
+                        .await;
+                } else {
+                    self.terminal_drop(
+                        delivery,
+                        TerminalDropReason::DeadLetterDisabled,
+                        envelope_identity(&env),
+                        // The counted attempts (ADR-0036 decision 8): the reconciled counter plus
+                        // this delivery, as on the retry path.
+                        Some(env.attempts().saturating_add(1)),
+                    )
                     .await;
+                }
             }
             UnknownUrnStrategy::Fail => {
                 let cause = unknown_urn_cause(urn);
@@ -839,7 +1028,7 @@ impl<T: Transport> App<T> {
             // A releaser redelivers the original in place; the broker's own delivery count then
             // carries the incremented attempt (no re-publish, no ack).
             if self
-                .release(delivery, self.backoff.delay(env.attempts()))
+                .release_for_retry(delivery, self.backoff.delay(env.attempts()))
                 .await
             {
                 return;
@@ -864,8 +1053,20 @@ impl<T: Transport> App<T> {
                 .await;
             return;
         }
-        // Retries exhausted and no dead-letter configured: drop it (ack so it leaves the queue).
-        self.ack(delivery).await;
+        // Retries exhausted and no dead-letter configured: a terminal drop (ack so it leaves the
+        // queue, and say so, ADR-0044).
+        let reason = if unknown_urn {
+            TerminalDropReason::UnknownUrn
+        } else {
+            TerminalDropReason::Exhausted
+        };
+        self.terminal_drop(
+            delivery,
+            reason,
+            envelope_identity(&env),
+            Some(env.attempts()),
+        )
+        .await;
     }
 
     async fn dead_letter_message(
@@ -949,7 +1150,25 @@ impl<T: Transport> App<T> {
     /// message is neither re-published nor acked and the broker redelivers it when its reservation
     /// lapses (a release never deletes the message).
     async fn release(&self, delivery: &Delivery, delay: Duration) -> bool {
-        let Some(release) = self.capabilities.release else {
+        self.release_via(self.capabilities.release, delivery, delay)
+            .await
+    }
+
+    /// [`App::release`] for a retry under the attempt cap: it goes through
+    /// [`Releaser::release_for_retry`], which a transport may treat differently from an explicit
+    /// release.
+    async fn release_for_retry(&self, delivery: &Delivery, delay: Duration) -> bool {
+        self.release_via(self.capabilities.release_for_retry, delivery, delay)
+            .await
+    }
+
+    async fn release_via(
+        &self,
+        release: Option<ReleaseFn<T>>,
+        delivery: &Delivery,
+        delay: Duration,
+    ) -> bool {
+        let Some(release) = release else {
             return false;
         };
         match release(&self.transport, delivery, delay).await {
@@ -1001,6 +1220,7 @@ impl<T: Releaser> App<T> {
     #[must_use]
     pub fn with_releaser(mut self) -> Self {
         self.capabilities.release = Some(release_via::<T>);
+        self.capabilities.release_for_retry = Some(release_for_retry_via::<T>);
         self
     }
 }

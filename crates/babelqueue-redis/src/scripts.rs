@@ -173,3 +173,21 @@ return 0
 ",
     )
 });
+
+/// KEYS: processing, deadlines. ARGV: token, raw, new body, new deadline score. Gated deferred
+/// release of the legacy layout: after the gate, the reservation keeps its place in `:processing`
+/// under the new body and a new deadline, so the sweep brings it back to the ready list once the
+/// delay has passed (the legacy layout has no delayed set).
+pub(crate) static DEFER_LEGACY: LazyLock<Script> = LazyLock::new(|| {
+    Script::new(
+        r"
+if redis.call('zrem', KEYS[2], ARGV[1] .. ':' .. ARGV[2]) == 1 then
+    redis.call('lrem', KEYS[1], 1, ARGV[2])
+    redis.call('rpush', KEYS[1], ARGV[3])
+    redis.call('zadd', KEYS[2], ARGV[4], ARGV[1] .. ':' .. ARGV[3])
+    return 1
+end
+return 0
+",
+    )
+});

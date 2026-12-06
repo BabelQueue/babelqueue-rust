@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/babelqueue", "crates/babelqueue-redis"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 # MSRV: verified with `cargo msrv --path crates/<crate> verify` (cargo-msrv 0.19.6; `find --min 1.85.0` bisected to the edition-2024 floor). Re-verify when a transport dependency lands.
 rust-version = "1.85"

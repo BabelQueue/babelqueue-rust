@@ -259,6 +259,52 @@ impl<'de> DeserializeSeed<'de> for ValidateSeed {
     }
 }
 
+/// Rejects a lone surrogate escape anywhere in the strings (member names included) of a JSON value,
+/// and nothing else: a number outside the `f64` range in an unknown member stays accepted and its
+/// text is kept verbatim (ADR-0045). `text` is already well-formed JSON (it is a `RawValue`), so the
+/// scan only tracks string boundaries and `\u` escapes; a `\uXXXX` high surrogate must be followed
+/// by a `\uXXXX` low one, and a low one may only follow a high one.
+fn reject_lone_surrogates(text: &str, pointer: &str) -> Result<(), DecodeError> {
+    if has_lone_surrogate(text.as_bytes()) {
+        return Err(invalid(
+            pointer,
+            "made of strings without a lone surrogate escape (ADR-0045)",
+        ));
+    }
+    Ok(())
+}
+
+fn unicode_escape(bytes: &[u8], at: usize) -> Option<u32> {
+    if bytes.get(at) != Some(&b'\\') || bytes.get(at + 1) != Some(&b'u') {
+        return None;
+    }
+    let hex = std::str::from_utf8(bytes.get(at + 2..at + 6)?).ok()?;
+    u32::from_str_radix(hex, 16).ok()
+}
+
+fn has_lone_surrogate(bytes: &[u8]) -> bool {
+    let (mut i, mut in_string) = (0, false);
+    while i < bytes.len() {
+        match (in_string, bytes[i]) {
+            (_, b'"') => {
+                in_string = !in_string;
+                i += 1;
+            }
+            (true, b'\\') => match unicode_escape(bytes, i) {
+                Some(0xD800..=0xDBFF) => match unicode_escape(bytes, i + 6) {
+                    Some(0xDC00..=0xDFFF) => i += 12,
+                    _ => return true,
+                },
+                Some(0xDC00..=0xDFFF) => return true,
+                Some(_) => i += 6,
+                None => i += 2,
+            },
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 fn validate_data(text: &str) -> Result<(), DecodeError> {
     let mut de = serde_json::Deserializer::from_str(text);
     (&mut de).deserialize_any(Validate).map_err(|_| {
@@ -364,7 +410,10 @@ fn meta_from(raw: &RawValue) -> Result<(Meta, Vec<RawMember>, Vec<String>), Deco
                 meta.created_at = uint_or_null(value, "/meta/created_at")?.unwrap_or(0);
             }
             other if FORBIDDEN_META_KEYS.contains(&other) => forbidden.push(name),
-            _ => extras.push((name, owned(value))),
+            _ => {
+                reject_lone_surrogates(value.get(), &format!("/meta/{name}"))?;
+                extras.push((name, owned(value)));
+            }
         }
     }
     forbidden.sort_unstable();
@@ -446,7 +495,10 @@ fn build(members: Members<'_>) -> Result<Decoded, DecodeError> {
             }
             "dead_letter" => env.dead_letter = dead_letter_from(value)?,
             "timestamp" => forbidden_top.push("timestamp"),
-            _ => env.extras.push((name, owned(value))),
+            _ => {
+                reject_lone_surrogates(value.get(), &format!("/{name}"))?;
+                env.extras.push((name, owned(value)));
+            }
         }
     }
 
@@ -859,6 +911,33 @@ mod tests {
         // reads strings the way a consumer would, and a lone surrogate cannot be read as a string.
         assert!(decode(br#"{"job":"urn:a","data":{"s":"\ud800"}}"#).is_err());
         assert!(decode(r#"{"job":"urn:a","data":{"s":"😀"}}"#.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn a_lone_surrogate_in_an_unknown_member_value_is_poison() {
+        // ADR-0045: any JSON string, at any depth, in an unknown top-level or `meta` member.
+        for text in [
+            r#"{"job":"urn:a","x":"\ud800"}"#,
+            r#"{"job":"urn:a","x":["ok",{"k":"\udc00"}]}"#,
+            r#"{"job":"urn:a","x":{"\ud800":1}}"#,
+            r#"{"job":"urn:a","meta":{"vendor":"\ud83d"}}"#,
+            r#"{"job":"urn:a","meta":{"vendor":{"deep":["\ud83d!"]}}}"#,
+        ] {
+            let err = poison(text);
+            assert!(
+                matches!(err, DecodeError::InvalidField { ref pointer, .. } if pointer == "/x" || pointer == "/meta/vendor"),
+                "{text}: {err}"
+            );
+        }
+        // A valid pair, an escaped backslash and a raw non-BMP character stay accepted and verbatim,
+        // and so does a number outside the f64 range (only surrogates are checked here).
+        let value = r#""😀 \\ud800 😀""#;
+        let text = format!(r#"{{"job":"urn:a","x":{value},"y":1e400}}"#);
+        let env = ok(&text).into_envelope();
+        assert_eq!(
+            env.extras().collect::<Vec<_>>(),
+            vec![("x", value), ("y", "1e400")]
+        );
     }
 
     #[test]

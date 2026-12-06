@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use babelqueue::{App, HandlerError, Transport, UnknownUrnStrategy};
+use babelqueue::{App, Backoff, HandlerError, Releaser, Transport, UnknownUrnStrategy};
 use babelqueue_redis::{Layout, Options, RedisTransport, legacy_keys, zset_keys};
 use redis::aio::MultiplexedConnection;
 use serde_json::{Value, json};
@@ -220,13 +220,156 @@ async fn publish_stores_the_bytes_untouched_and_pop_returns_them() {
     }
 }
 
+/// A retry under the cap goes back through the transport's release with the app's backoff delay: on
+/// the zset layout the message waits in `:delayed` instead of being ready again at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_under_the_cap_waits_out_the_backoff_on_the_zset_layout() {
+    live!(admin, _guard);
+    let queue = unique("backoff");
+    del(&mut admin, &queue).await;
+    let mut app = App::new(transport(Layout::Zset, Options::new()).await)
+        .queue(queue.clone())
+        .max_attempts(3)
+        .backoff(Backoff::new(Duration::from_secs(30)))
+        .poll_timeout(Duration::from_millis(200))
+        .with_releaser();
+    app.handle("urn:babel:t:fail", |_env, _delivery| async {
+        Err(HandlerError::msg("transient"))
+    });
+    app.publish("urn:babel:t:fail", &json!({"n": 1}))
+        .await
+        .expect("publish");
+    assert_eq!(app.drain(&queue, 1).await.expect("drain"), 1);
+    let z = zset_keys("queues:", &queue);
+    assert_eq!(zcard(&mut admin, &z.delayed).await, 1, "waits in :delayed");
+    assert_eq!(
+        llen(&mut admin, &z.ready).await,
+        0,
+        "not ready again at once"
+    );
+    assert_eq!(zcard(&mut admin, &z.reserved).await, 0);
+    del(&mut admin, &queue).await;
+}
+
+/// The legacy layout has no delayed set: a retry under the cap with a backoff stays in `:processing`
+/// under a deadline of now + backoff and the sweep returns it, with `attempts + 1`, only after that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_under_the_cap_waits_out_the_backoff_on_the_legacy_layout() {
+    live!(admin, _guard);
+    let queue = unique("legacy-backoff");
+    del(&mut admin, &queue).await;
+    let offset = Arc::new(AtomicU64::new(0));
+    let skew = Arc::clone(&offset);
+    let start = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs_f64();
+    let options = Options::new().clock(move || start + skew.load(Ordering::SeqCst) as f64);
+    let mut app = App::new(transport(Layout::Legacy, options).await)
+        .queue(queue.clone())
+        .max_attempts(3)
+        .backoff(Backoff::new(Duration::from_secs(30)))
+        .poll_timeout(Duration::from_millis(200))
+        .with_releaser();
+    app.handle("urn:babel:t:fail", |_env, _delivery| async {
+        Err(HandlerError::msg("transient"))
+    });
+    app.publish("urn:babel:t:fail", &json!({"n": 1}))
+        .await
+        .expect("publish");
+    assert_eq!(app.drain(&queue, 1).await.expect("drain"), 1);
+    let keys = legacy_keys(&queue);
+    assert_eq!(llen(&mut admin, &keys.ready).await, 0, "not ready at once");
+    assert_eq!(llen(&mut admin, &keys.processing).await, 1, "held back");
+    assert_eq!(zcard(&mut admin, &keys.deadlines).await, 1);
+    let early = app
+        .transport()
+        .pop(&queue, Duration::ZERO)
+        .await
+        .expect("pop");
+    assert!(early.is_none(), "not redelivered before the backoff");
+
+    offset.store(31, Ordering::SeqCst);
+    let back = app
+        .transport()
+        .pop(&queue, Duration::ZERO)
+        .await
+        .expect("pop")
+        .expect("redelivered after the backoff");
+    let body: Value = serde_json::from_slice(&back.body).expect("json");
+    assert_eq!(body["attempts"], 1, "the retry counted once");
+    del(&mut admin, &queue).await;
+}
+
+/// Legacy retry without a backoff: the reservation is re-armed for the `retry_after` lease (a
+/// transient failure must not burn the attempts within milliseconds); an explicit `release` with a
+/// zero delay still returns the message at once, counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_legacy_retry_without_a_backoff_waits_out_retry_after_but_an_explicit_release_does_not() {
+    live!(admin, _guard);
+    let queue = unique("legacy-lease");
+    del(&mut admin, &queue).await;
+    let offset = Arc::new(AtomicU64::new(0));
+    let skew = Arc::clone(&offset);
+    let start = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_secs_f64();
+    let options = Options::new()
+        .retry_after(Duration::from_secs(90))
+        .clock(move || start + skew.load(Ordering::SeqCst) as f64);
+    let mut app = App::new(transport(Layout::Legacy, options).await)
+        .queue(queue.clone())
+        .max_attempts(3)
+        .poll_timeout(Duration::from_millis(200))
+        .with_releaser();
+    app.handle("urn:babel:t:fail", |_env, _delivery| async {
+        Err(HandlerError::msg("transient"))
+    });
+    app.publish("urn:babel:t:fail", &json!({"n": 1}))
+        .await
+        .expect("publish");
+    assert_eq!(app.drain(&queue, 1).await.expect("drain"), 1);
+    let keys = legacy_keys(&queue);
+    assert_eq!(llen(&mut admin, &keys.ready).await, 0);
+    assert_eq!(llen(&mut admin, &keys.processing).await, 1, "re-armed");
+    offset.store(60, Ordering::SeqCst);
+    let early = app.transport().pop(&queue, Duration::ZERO).await;
+    assert!(early.expect("pop").is_none(), "still inside the lease");
+    offset.store(91, Ordering::SeqCst);
+    let back = app
+        .transport()
+        .pop(&queue, Duration::ZERO)
+        .await
+        .expect("pop")
+        .expect("redelivered once the lease has passed");
+    let body: Value = serde_json::from_slice(&back.body).expect("json");
+    assert_eq!(body["attempts"], 1, "counted once");
+
+    // An explicit release with a zero delay is immediate, whatever `retry_after` says.
+    app.transport()
+        .release(&back, Duration::ZERO)
+        .await
+        .expect("release");
+    assert_eq!(llen(&mut admin, &keys.ready).await, 1);
+    assert_eq!(llen(&mut admin, &keys.processing).await, 0);
+    del(&mut admin, &queue).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_app_retries_a_failing_handler_then_dead_letters_it() {
     live!(admin, _guard);
     for (name, layout) in LAYOUTS {
         let queue = unique(name);
         del(&mut admin, &queue).await;
-        let mut app = App::new(transport(layout, Options::new()).await)
+        // A legacy retry without a backoff waits out the `retry_after` lease (tested below); with
+        // the lease disabled it returns to the ready list at once, counted, which is what this
+        // end-to-end retry-then-dead-letter walk needs.
+        let options = match layout {
+            Layout::Legacy => Options::new().without_retry_after(),
+            _ => Options::new(),
+        };
+        let mut app = App::new(transport(layout, options).await)
             .queue(queue.clone())
             .max_attempts(2)
             .dead_letter(true)

@@ -15,12 +15,15 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use babelqueue::results::{CaseResult, Results, manifest_case_ids};
-use babelqueue::{DeadLetterSettler, Delivery, ReleaseError, Releaser, Transport};
+use babelqueue::{
+    App, DeadLetterSettler, Delivery, Envelope, HandlerError, ReleaseError, Releaser,
+    TerminalDropEvent, Transport, UnknownUrnStrategy,
+};
 use babelqueue_redis::{Layout, Options, RedisTransport, delay_score, legacy_keys, zset_keys};
 use redis::aio::MultiplexedConnection;
 use serde_json::Value;
@@ -278,6 +281,10 @@ struct CaseRun {
     queue: String,
     layout: Layout,
     held: HashMap<String, Delivery>,
+    /// The terminal-drop warnings the last `terminal` step captured (ADR-0044 decision 2).
+    drops: Arc<Mutex<Vec<TerminalDropEvent>>>,
+    /// `(meta.id, trace_id)` of the body the last `terminal` step handled: what the warning must name.
+    terminal_identity: (String, String),
     violations: Vec<String>,
 }
 
@@ -513,6 +520,10 @@ impl CaseRun {
                         .await
                         .map_err(|e| e.to_string())?;
                 }
+                "terminal" => {
+                    let delivery = self.reservation(&label, step)?;
+                    self.terminal(step, delivery).await?;
+                }
                 other => return Err(format!("unknown op {other:?}")),
             }
             Ok(())
@@ -530,6 +541,77 @@ impl CaseRun {
         for (key, want) in &expect {
             self.assert_expect(&label, key, want, &outcome, &handler_body, reported)
                 .await;
+        }
+    }
+
+    /// The `terminal` op (1.13.0): hands the held reservation to the SDK's real consumer path
+    /// ([`App::process`]) configured with dead-lettering OFF and the case's attempt cap, and captures
+    /// the terminal-drop warnings it writes.
+    async fn terminal(&mut self, step: &Value, delivery: Delivery) -> Result<(), String> {
+        let body: Value = serde_json::from_slice(&delivery.body).map_err(|e| e.to_string())?;
+        let urn = body["job"].as_str().ok_or("terminal: body has no job")?;
+        self.terminal_identity = (
+            body["meta"]["id"].as_str().unwrap_or_default().to_owned(),
+            body["trace_id"].as_str().unwrap_or_default().to_owned(),
+        );
+        let cap = step["max_attempts"]
+            .as_u64()
+            .ok_or("terminal: max_attempts")?;
+        let mut app = App::new(self.transport.clone())
+            .queue(self.queue.clone())
+            .max_attempts(cap)
+            .dead_letter(step["dead_letter"].as_bool().unwrap_or(false))
+            .with_releaser()
+            .with_dead_letter_settler();
+        match step["trigger"].as_str() {
+            Some("handler_fails") => {
+                app.handle(urn, |_env: Arc<Envelope>, _delivery: Arc<Delivery>| async {
+                    Err::<(), _>(HandlerError::msg("boom"))
+                })
+            }
+            Some("unknown_urn") => {
+                let strategy: UnknownUrnStrategy = step["on_unknown_urn"]
+                    .as_str()
+                    .ok_or("terminal: on_unknown_urn")?
+                    .parse()?;
+                app = app.unknown_urn_strategy(strategy);
+            }
+            other => return Err(format!("terminal: unknown trigger {other:?}")),
+        }
+        let sink = Arc::clone(&self.drops);
+        sink.lock().unwrap().clear();
+        let app = app.on_terminal_drop(move |event| sink.lock().unwrap().push(event.clone()));
+        app.process(delivery).await;
+        Ok(())
+    }
+
+    /// `expect.logged`: exactly one captured warning, with the reason and the body's identity.
+    fn assert_logged(&mut self, label: &str, want: &Value) {
+        let events = self.drops.lock().unwrap().clone();
+        let [event] = events.as_slice() else {
+            self.fail(
+                label,
+                format!("logged {} warnings, want exactly 1", events.len()),
+            );
+            return;
+        };
+        let record = event.to_string();
+        if want["reason"].as_str() != Some(event.reason.as_str()) {
+            self.fail(label, format!("logged reason in {record:?}, want {want}"));
+        }
+        let (meta_id, trace_id) = self.terminal_identity.clone();
+        let queue = self.queue.clone();
+        for (what, needle) in [
+            ("meta.id", meta_id.as_str()),
+            ("trace_id", trace_id.as_str()),
+            ("queue", queue.as_str()),
+        ] {
+            if needle.is_empty() || !record.contains(needle) {
+                self.fail(
+                    label,
+                    format!("record {record:?} lacks the {what} {needle}"),
+                );
+            }
         }
     }
 
@@ -629,6 +711,7 @@ impl CaseRun {
                 self.assert_zset(label, "deadlines", &legacy.deadlines, want, true)
                     .await
             }
+            "logged" => self.assert_logged(label, want),
             "tokens_distinct" => {
                 let members = self.zrange(&legacy.deadlines).await;
                 let tokens: Vec<&[u8]> = members
@@ -772,6 +855,8 @@ async fn run_case(admin: &MultiplexedConnection, case: &Value) -> Vec<String> {
         queue: queue.clone(),
         layout,
         held: HashMap::new(),
+        drops: Arc::default(),
+        terminal_identity: (String::new(), String::new()),
         violations: Vec::new(),
     };
     let mut cleanup = Cleanup::new(admin.clone(), &queue);
