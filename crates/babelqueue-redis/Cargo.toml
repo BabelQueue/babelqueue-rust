@@ -20,7 +20,7 @@ default = []
 tls-rustls = ["redis/tokio-rustls-comp"]
 
 [dependencies]
-babelqueue = { version = "0.1.0", path = "../babelqueue" }
+babelqueue = { version = "0.2.0", path = "../babelqueue" }
 getrandom.workspace = true
 serde_json.workspace = true
 redis = { version = "1.8", default-features = false, features = ["tokio-comp", "connection-manager", "script"] }

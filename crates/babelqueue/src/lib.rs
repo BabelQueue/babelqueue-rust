@@ -49,8 +49,9 @@ pub mod results;
 pub mod schema;
 
 pub use app::{
-    App, DeadLetterEvent, HandlerError, HandlerFuture, PublishError,
-    UNSUPPORTED_SCHEMA_ROUTE_PREFIX, UnknownUrnStrategy, truncate_declared_version,
+    App, DeadLetterEvent, HandlerError, HandlerFuture, PublishError, TerminalDropEvent,
+    TerminalDropReason, UNSUPPORTED_SCHEMA_ROUTE_PREFIX, UnknownUrnStrategy,
+    truncate_declared_version,
 };
 pub use backoff::{Backoff, Jitter};
 pub use codec::decode::{Decoded, decode};

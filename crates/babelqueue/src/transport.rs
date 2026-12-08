@@ -231,6 +231,20 @@ pub trait Releaser: Transport {
         delivery: &Delivery,
         delay: Duration,
     ) -> impl Future<Output = Result<(), ReleaseError>> + Send;
+
+    /// Releases `delivery` because its processing failed under the attempt cap (a handler failure, an
+    /// unknown URN under `fail`, a poison body on its bounded retry path), as opposed to a release
+    /// the caller asked for ([`Releaser::release`], e.g. `UnknownUrnStrategy::Release`). `delay` is
+    /// the runtime's backoff delay, zero when none is configured. The default is
+    /// [`Releaser::release`]; a transport whose layout has no delay of its own overrides it to
+    /// re-arm the reservation (the Redis legacy layout falls back to its `retry_after` lease).
+    fn release_for_retry(
+        &self,
+        delivery: &Delivery,
+        delay: Duration,
+    ) -> impl Future<Output = Result<(), ReleaseError>> + Send {
+        self.release(delivery, delay)
+    }
 }
 
 /// Optional capability: write `body` to `dlq_queue` and settle `delivery` (the equivalent of an

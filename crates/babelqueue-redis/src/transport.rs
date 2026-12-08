@@ -411,6 +411,36 @@ impl RedisTransport {
     }
 }
 
+impl RedisTransport {
+    /// The gated deferred release of the legacy layout: the reservation stays in `:processing`
+    /// under `body` and a deadline `delay` from now, and the sweep returns it to the ready list when
+    /// the deadline passes. A reservation that already expired touches nothing and logs a warning.
+    async fn legacy_defer(
+        &self,
+        queue: &str,
+        raw: &[u8],
+        token: &str,
+        body: &[u8],
+        delay: Duration,
+    ) -> Result<(), TransportError> {
+        let keys = legacy_keys(queue);
+        let moved: i64 = scripts::DEFER_LEGACY
+            .key(&keys.processing)
+            .key(&keys.deadlines)
+            .arg(token)
+            .arg(raw)
+            .arg(body)
+            .arg(delay_score(self.now(), delay).to_string())
+            .invoke_async(&mut self.conn.clone())
+            .await
+            .map_err(redis_err)?;
+        if moved == 0 {
+            tracing::warn!(queue, "babelqueue-redis: reservation expired");
+        }
+        Ok(())
+    }
+}
+
 // ----- Transport ------------------------------------------------------------------------------
 
 impl Transport for RedisTransport {
@@ -528,11 +558,42 @@ impl Releaser for RedisTransport {
     ///
     /// Zset: one script removes the reservation from `:reserved` and adds the body to `:delayed` at
     /// `floor(now)+ceil(delay)`; the body is the message re-encoded by the codec with
-    /// `attempts + 1`, unknown keys and their types preserved. Legacy: a gated move back to the
-    /// ready list with `attempts + 1`; that layout has no delayed set, so `delay` is not honoured.
+    /// `attempts + 1`, unknown keys and their types preserved. Legacy: a gated release with
+    /// `attempts + 1`. That layout has no delayed set, so a non-zero `delay` keeps the message in
+    /// `:processing` under a new deadline of `floor(now)+ceil(delay)` and the sweep that runs before
+    /// every reserve brings it back after the delay; a zero `delay` moves it to the ready list at
+    /// once (the `legacy_release_gate` conformance cases).
     /// A body that does not decode yields [`ReleaseError::Unsupported`], and the `App` falls back
     /// to re-publish plus ack.
     async fn release(&self, delivery: &Delivery, delay: Duration) -> Result<(), ReleaseError> {
+        self.release_after(delivery, delay).await
+    }
+
+    /// A retry under the attempt cap. Zset: as [`Releaser::release`]. Legacy: the reservation is
+    /// re-armed for `delay` (the runtime's backoff) or, when there is none, for the `retry_after`
+    /// lease, so a transient failure does not use up the attempts within milliseconds; with
+    /// `retry_after` disabled and no backoff the message returns to the ready list at once, counted
+    /// (`attempts + 1`). An explicit `release` with a zero delay stays immediate (the
+    /// `legacy_release_gate` conformance cases).
+    async fn release_for_retry(
+        &self,
+        delivery: &Delivery,
+        delay: Duration,
+    ) -> Result<(), ReleaseError> {
+        let delay = match (self.options.layout, delay.is_zero()) {
+            (Layout::Legacy, true) => self.options.retry_after.unwrap_or(delay),
+            _ => delay,
+        };
+        self.release_after(delivery, delay).await
+    }
+}
+
+impl RedisTransport {
+    async fn release_after(
+        &self,
+        delivery: &Delivery,
+        delay: Duration,
+    ) -> Result<(), ReleaseError> {
         let handle = Self::handle(delivery).map_err(ReleaseError::Failed)?;
         match handle {
             Handle::Zset { job, reserved } => {
@@ -553,7 +614,13 @@ impl Releaser for RedisTransport {
                 let body = body_for_release(&delivery.body).ok_or(ReleaseError::Unsupported)?;
                 let framed =
                     frame_value(&body, &delivery.headers).ok_or(ReleaseError::Unsupported)?;
-                self.legacy_move(&delivery.queue, raw, token, &delivery.queue, &framed)
+                if delay.is_zero() {
+                    return self
+                        .legacy_move(&delivery.queue, raw, token, &delivery.queue, &framed)
+                        .await
+                        .map_err(ReleaseError::Failed);
+                }
+                self.legacy_defer(&delivery.queue, raw, token, &framed, delay)
                     .await
                     .map_err(ReleaseError::Failed)
             }

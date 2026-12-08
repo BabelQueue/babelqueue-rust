@@ -16,8 +16,9 @@ use babelqueue::idempotency::{self, InMemoryStore};
 use babelqueue::schema::{self, MapProvider};
 use babelqueue::{
     App, Backoff, DeadLetterEvent, DeadLetterSettler, Delivery, Envelope, HandlerError,
-    HeaderPublisher, InMemoryTransport, MakeOptions, ReleaseError, Releaser, Transport,
-    TransportError, UNSUPPORTED_SCHEMA_ROUTE_PREFIX, UnknownUrnStrategy, decode, make,
+    HeaderPublisher, InMemoryTransport, MakeOptions, ReleaseError, Releaser, TerminalDropEvent,
+    TerminalDropReason, Transport, TransportError, UNSUPPORTED_SCHEMA_ROUTE_PREFIX,
+    UnknownUrnStrategy, decode, make,
 };
 use serde_json::{Value, json};
 
@@ -69,6 +70,8 @@ struct Spy {
     fail_ack: Mutex<bool>,
     release_mode: Mutex<ReleaseMode>,
     releases: Mutex<Vec<(String, Duration)>>,
+    /// The releases that came through `release_for_retry` (a retry under the cap), a subset of `releases`.
+    retry_releases: Mutex<Vec<(String, Duration)>>,
     settled: Mutex<Vec<(String, Vec<u8>)>>,
     delivery_counts: Mutex<HashMap<String, u64>>,
 }
@@ -82,6 +85,7 @@ impl Spy {
             fail_ack: Mutex::new(false),
             release_mode: Mutex::new(ReleaseMode::Ok),
             releases: Mutex::new(Vec::new()),
+            retry_releases: Mutex::new(Vec::new()),
             settled: Mutex::new(Vec::new()),
             delivery_counts: Mutex::new(HashMap::new()),
         }
@@ -147,6 +151,28 @@ impl Releaser for Spy {
                 Ok(())
             }
         }
+    }
+
+    async fn release_for_retry(
+        &self,
+        delivery: &Delivery,
+        delay: Duration,
+    ) -> Result<(), ReleaseError> {
+        self.release_noting_retry(delivery, delay).await
+    }
+}
+
+impl Spy {
+    async fn release_noting_retry(
+        &self,
+        delivery: &Delivery,
+        delay: Duration,
+    ) -> Result<(), ReleaseError> {
+        self.retry_releases
+            .lock()
+            .unwrap()
+            .push((delivery.queue.clone(), delay));
+        Releaser::release(self, delivery, delay).await
     }
 }
 
@@ -579,8 +605,10 @@ fn unknown_urn_release_uses_the_in_place_releaser_with_its_delay() {
 }
 
 #[test]
-fn unknown_urn_dead_letter_writes_immediately_even_with_dead_lettering_off() {
-    let app = memory_app().unknown_urn_strategy(UnknownUrnStrategy::DeadLetter);
+fn unknown_urn_dead_letter_writes_immediately_with_dead_lettering_on() {
+    let app = memory_app()
+        .dead_letter(true)
+        .unknown_urn_strategy(UnknownUrnStrategy::DeadLetter);
     block_on(app.publish("urn:babel:nobody", &json!({}))).unwrap();
     block_on(app.drain("orders", 0)).unwrap();
     let record = parse(&app.transport().bodies("orders.dlq")[0]);
@@ -936,6 +964,36 @@ fn a_releaser_returns_the_message_in_place_with_the_backoff_delay() {
 }
 
 #[test]
+fn a_failed_handler_and_an_unknown_urn_under_fail_release_for_retry_but_the_release_strategy_does_not()
+ {
+    // A handler failure and an unknown URN under `fail` are retries under the cap: they reach
+    // `Releaser::release_for_retry` with the backoff delay (zero when there is none).
+    let app = spy_app().with_releaser();
+    app.transport()
+        .put("orders", &body(URN, &json!({}), "orders"));
+    app.transport()
+        .put("orders", &body("urn:babel:nobody", &json!({}), "orders"));
+    block_on(app.drain("orders", 2)).unwrap();
+    assert_eq!(
+        *app.transport().retry_releases.lock().unwrap(),
+        [
+            ("orders".to_owned(), Duration::ZERO),
+            ("orders".to_owned(), Duration::ZERO)
+        ]
+    );
+    // `UnknownUrnStrategy::Release` is an explicit release: plain `Releaser::release`.
+    let app = App::new(Spy::new())
+        .queue("orders")
+        .unknown_urn_strategy(UnknownUrnStrategy::Release)
+        .with_releaser();
+    app.transport()
+        .put("orders", &body("urn:babel:nobody", &json!({}), "orders"));
+    block_on(app.drain("orders", 1)).unwrap();
+    assert_eq!(app.transport().releases.lock().unwrap().len(), 1);
+    assert!(app.transport().retry_releases.lock().unwrap().is_empty());
+}
+
+#[test]
 fn an_unsupported_release_falls_back_to_republish_and_ack() {
     let app = spy_app().with_releaser();
     *app.transport().release_mode.lock().unwrap() = ReleaseMode::Unsupported;
@@ -1157,4 +1215,187 @@ fn schema_wrap_sends_invalid_data_down_the_dead_letter_path() {
     assert!(error.contains("must be >= 1"), "{error}");
     assert!(schema::check(&*provider, URN, &json!({"order_id": 9})).is_ok());
     assert!(schema::check(&*provider, URN, &json!({})).is_err());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Terminal drop with dead-lettering off (ADR-0044)
+// ---------------------------------------------------------------------------------------------
+
+type DropLog = Arc<Mutex<Vec<TerminalDropEvent>>>;
+
+fn with_drop_log(app: App<InMemoryTransport>) -> (App<InMemoryTransport>, DropLog) {
+    let log: DropLog = Arc::default();
+    let sink = Arc::clone(&log);
+    (
+        app.on_terminal_drop(move |e| sink.lock().unwrap().push(e.clone())),
+        log,
+    )
+}
+
+fn no_handler_app(attempts: u64, strategy: UnknownUrnStrategy) -> App<InMemoryTransport> {
+    memory_app()
+        .max_attempts(attempts)
+        .unknown_urn_strategy(strategy)
+}
+
+#[test]
+fn an_exhausted_failure_with_dead_lettering_off_is_dropped_and_logged_once() {
+    let (app, log) = with_drop_log(failing_app(false));
+    let original = body(URN, &json!({"order_id": 7}), "orders");
+    block_on(app.transport().publish("orders", &original)).unwrap();
+    assert_eq!(block_on(app.drain("orders", 0)).unwrap(), 3);
+    assert_eq!(app.transport().size("orders"), 0);
+    assert_eq!(app.transport().size("orders.dlq"), 0);
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 1, "one record per terminal drop, none per retry");
+    let parsed = parse(&original);
+    assert_eq!(log[0].reason, TerminalDropReason::Exhausted);
+    assert_eq!(log[0].meta_id, parsed["meta"]["id"].as_str().unwrap());
+    assert_eq!(log[0].trace_id, parsed["trace_id"].as_str().unwrap());
+    assert_eq!(log[0].queue, "orders");
+    assert_eq!(log[0].attempts, Some(3));
+}
+
+#[test]
+fn the_terminal_drop_record_renders_the_contract_fields() {
+    let (app, log) = with_drop_log(failing_app(false));
+    block_on(
+        app.transport()
+            .publish("orders", &body(URN, &json!({}), "orders")),
+    )
+    .unwrap();
+    block_on(app.drain("orders", 0)).unwrap();
+    let line = log.lock().unwrap()[0].to_string();
+    assert!(
+        line.starts_with("terminal drop: reason=exhausted meta_id="),
+        "{line}"
+    );
+    assert!(line.contains(" trace_id="), "{line}");
+    assert!(line.ends_with(" queue=orders attempts=3"), "{line}");
+    // Not an envelope, no counted attempts: the identity fields are empty and `attempts` is left out.
+    let (app, log) = with_drop_log(no_handler_app(3, UnknownUrnStrategy::DeadLetter));
+    block_on(app.process(gated_delivery(b"not json")));
+    assert_eq!(
+        log.lock().unwrap()[0].to_string(),
+        "terminal drop: reason=dead_letter_disabled meta_id= trace_id= queue=orders"
+    );
+}
+
+#[test]
+fn an_unknown_urn_under_fail_ends_in_a_logged_drop_at_the_cap() {
+    let (app, log) = with_drop_log(no_handler_app(2, UnknownUrnStrategy::Fail));
+    block_on(app.publish("urn:babel:nobody", &json!({}))).unwrap();
+    assert_eq!(block_on(app.drain("orders", 0)).unwrap(), 2);
+    assert_eq!(app.transport().size("orders"), 0);
+    assert_eq!(app.transport().size("orders.dlq"), 0);
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].reason, TerminalDropReason::UnknownUrn);
+    assert_eq!(log[0].attempts, Some(2));
+}
+
+#[test]
+fn the_dead_letter_strategy_with_dead_lettering_off_drops_and_never_writes() {
+    let (app, log) = with_drop_log(no_handler_app(3, UnknownUrnStrategy::DeadLetter));
+    block_on(app.publish("urn:babel:nobody", &json!({}))).unwrap();
+    assert_eq!(block_on(app.drain("orders", 0)).unwrap(), 1);
+    assert_eq!(app.transport().size("orders"), 0);
+    assert_eq!(app.transport().size("orders.dlq"), 0);
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].reason, TerminalDropReason::DeadLetterDisabled);
+    assert!(!log[0].meta_id.is_empty() && !log[0].trace_id.is_empty());
+    // A first delivery has been counted once (ADR-0036 decision 8), not zero times.
+    assert_eq!(log[0].attempts, Some(1));
+}
+
+#[test]
+fn nothing_is_logged_when_the_message_is_kept_or_the_drop_is_the_operators_choice() {
+    // Dead-lettering on: the DLQ keeps the message.
+    let (app, log) = with_drop_log(failing_app(true));
+    block_on(
+        app.transport()
+            .publish("orders", &body(URN, &json!({}), "orders")),
+    )
+    .unwrap();
+    block_on(app.drain("orders", 0)).unwrap();
+    assert_eq!(app.transport().size("orders.dlq"), 1);
+    // An explicit delete.
+    let (delete, delete_log) = with_drop_log(no_handler_app(3, UnknownUrnStrategy::Delete));
+    block_on(delete.publish("urn:babel:nobody", &json!({}))).unwrap();
+    block_on(delete.drain("orders", 0)).unwrap();
+    // A handled message.
+    let (mut ok, ok_log) = with_drop_log(memory_app());
+    let hits = Arc::new(AtomicUsize::new(0));
+    ok.handle(URN, counting_handler(&hits));
+    block_on(ok.publish(URN, &json!({}))).unwrap();
+    block_on(ok.drain("orders", 0)).unwrap();
+    assert_eq!(hits.load(SeqCst), 1);
+    for log in [log, delete_log, ok_log] {
+        assert!(log.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_poison_body_with_dead_lettering_off_is_dropped_and_logged_at_the_cap() {
+    let (app, log) = with_drop_log(memory_app());
+    block_on(app.transport().publish("orders", b"garbage")).unwrap();
+    assert_eq!(block_on(app.drain("orders", 0)).unwrap(), 1);
+    assert_eq!(app.transport().size("orders.dlq"), 0);
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].reason, TerminalDropReason::Exhausted);
+    assert!(log[0].meta_id.is_empty() && log[0].trace_id.is_empty());
+    assert_eq!(log[0].queue, "orders");
+}
+
+#[test]
+fn poison_under_the_dead_letter_strategy_with_dead_lettering_off_is_logged_not_written() {
+    let (app, log) = with_drop_log(no_handler_app(3, UnknownUrnStrategy::DeadLetter));
+    block_on(app.transport().publish("orders", b"garbage")).unwrap();
+    block_on(app.drain("orders", 0)).unwrap();
+    assert_eq!(app.transport().size("orders.dlq"), 0);
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].reason, TerminalDropReason::DeadLetterDisabled);
+}
+
+#[test]
+fn a_version_gated_delivery_with_dead_lettering_off_is_dropped_and_logged_never_written() {
+    for strategy in [
+        UnknownUrnStrategy::Fail,
+        UnknownUrnStrategy::Release,
+        UnknownUrnStrategy::DeadLetter,
+    ] {
+        let (app, log) = with_drop_log(no_handler_app(3, strategy));
+        let original = versioned_body("2");
+        let delivery = gated_delivery(&original);
+        block_on(app.process(delivery));
+        assert_eq!(app.transport().size("orders.dlq"), 0, "{strategy:?}");
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), 1, "{strategy:?}");
+        assert_eq!(log[0].reason, TerminalDropReason::DeadLetterDisabled);
+        assert_eq!(log[0].attempts, None);
+    }
+    // The explicit delete is the operator's choice and stays silent.
+    let (app, log) = with_drop_log(no_handler_app(3, UnknownUrnStrategy::Delete));
+    block_on(app.process(gated_delivery(&versioned_body("2"))));
+    assert!(log.lock().unwrap().is_empty());
+}
+
+fn gated_delivery(body: &[u8]) -> Delivery {
+    Delivery::new("orders", body.to_vec())
+        .with_route_urn(format!("{UNSUPPORTED_SCHEMA_ROUTE_PREFIX}2"))
+}
+
+#[test]
+fn a_panicking_terminal_drop_hook_does_not_change_the_settlement() {
+    let app = failing_app(false).on_terminal_drop(|_| panic!("hook bug"));
+    block_on(
+        app.transport()
+            .publish("orders", &body(URN, &json!({}), "orders")),
+    )
+    .unwrap();
+    assert_eq!(block_on(app.drain("orders", 0)).unwrap(), 3);
+    assert_eq!(app.transport().size("orders"), 0);
 }
