@@ -1212,7 +1212,7 @@ fn classify(section: &str) -> Option<Status> {
             Skip("Pulsar binding: no Rust transport in 0.1")
         }
         "kafka" | "backoff" | "kafka_poison" => {
-            Skip("Kafka binding: no Rust transport in 0.1 (ADR-0041 decision 5)")
+            Elsewhere("crates/babelqueue-kafka/tests/conformance.rs")
         }
         "artemis" | "version_gate_artemis" => Skip("Artemis binding: no Rust transport in 0.1"),
         "rabbitmq" => Elsewhere("crates/babelqueue-rabbitmq/tests/conformance.rs"),

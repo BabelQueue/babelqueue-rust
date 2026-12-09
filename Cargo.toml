@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/babelqueue", "crates/babelqueue-redis", "crates/babelqueue-rabbitmq"]
+members = ["crates/babelqueue", "crates/babelqueue-redis", "crates/babelqueue-rabbitmq", "crates/babelqueue-kafka"]
 
 [workspace.package]
 version = "0.3.0"

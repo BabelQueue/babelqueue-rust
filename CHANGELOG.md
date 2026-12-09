@@ -9,6 +9,44 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+`babelqueue-kafka` 0.1.0 makes its first release, with the tag `kafka/v0.1.0`. The workspace
+version (the core, `babelqueue-redis`) is unchanged; the wire envelope stays `schema_version: 1`.
+
+### Added
+
+- `babelqueue-kafka` 0.1.0 (broker-bindings section 6, ADR-0046), on `rdkafka` 0.40.0 (librdkafka
+  2.16.0, built from the bundled sources and linked statically). This is the one crate with a C
+  dependency; it is opt-in, and the core and the other crates stay C-free. `KafkaTransport`:
+  the `bq-` record headers and `CreateTime` = `meta.created_at` on every publish, out-of-band
+  headers through `HeaderPublisher`, a consumer-group consumer with `enable.auto.commit=false`
+  (process-then-commit), `bq-attempts` as the authoritative attempt count, the `bq-schema-version`
+  gate (section 6.7), `Releaser` as the retry-tier republish (`<topic>.retry.<n>`,
+  `n = min(attempts, N - 1) + 1`) and, without tiers, the bounded in-place retry with a per-offset
+  delivery count (ADR-0044 decision 3), `DeadLetterSettler` writing `<topic>.dlq` with the key of
+  the consumed record and then committing, `publish_delayed` (smallest covering tier, never a
+  clamp), `declare_topics` and the `Reinjector` (re-inject consumer: pause and resume, wait out the
+  tier, write value and key byte for byte, commit after the write). Options: topic prefix, group,
+  client id, retry tiers (`DEFAULT_RETRY_TIERS`), produce timeout, any librdkafka setting through
+  `Options::set`. Features: `cmake-build`, `ssl`, `ssl-vendored` (off by default).
+- The Kafka conformance runner (`crates/babelqueue-kafka/tests/conformance.rs`): the `kafka`,
+  `backoff` and `kafka_poison` sections, each case offline on the records the transport builds and
+  live on what a broker really carries, plus live tests against a real broker.
+- CI: a Kafka broker started on a free host port in the `brokers` job, an MSRV leg for
+  `babelqueue-kafka`, the Kafka sections merged into `results.json`. Release: the `kafka/v*` tag.
+
+### Notes
+
+- Building `babelqueue-kafka` needs C and C++ compilers and GNU make; `cmake-build` needs CMake and
+  is the way on Windows (not tested in CI). MSRV 1.85 (the workspace floor), measured; `rdkafka`
+  declares 1.74 and its README 1.89.
+- The `kafka_poison` rows `meta.created_at negative`, `meta.created_at negative zero` and
+  `attempts negative zero` are reported as `skip` with the reason: the manifest says `no_identity`,
+  the core decoder rejects a negative integer member and says `poison` (the same bodies are `poison`
+  in `identity_verdict`, which passes). The fate on Kafka is the same (DLQ, `reason: poison`) and the
+  live half checks it.
+- The core conformance runner classifies the `kafka`, `backoff` and `kafka_poison` sections as run
+  by `babelqueue-kafka`.
+
 ## [0.3.0] - 2026-12-09
 
 The conformance suite moves to 1.14.0 (the notify token a poison pop consumes, and the counted,
