@@ -3,10 +3,15 @@
 //!
 //! * `redis_delay` and the static key names of `redis_layout` need no broker.
 //! * `redis` (payload identity) and the behavioural blocks of `redis_layout` (the zset and legacy
-//!   state machines) replay against a live Redis named by `REDIS_URL` (default
-//!   `redis://127.0.0.1:6379/0`), with the clock pinned per step. When `BQ_REQUIRE_REDIS` is set a
+//!   state machines) replay against a live Redis named by `REDIS_URL` (no default: a run
+//!   without it never reaches for a Redis that happens to listen on the well-known port), with the clock pinned per step. When `BQ_REQUIRE_REDIS` is set a
 //!   missing broker FAILS; when it is unset those cases skip and say so. Each case uses its own
 //!   queue name and deletes only its own keys, never `FLUSHDB`.
+//! * Since conformance 1.14.0 the `retry` op (the SDK's real consumer path below the cap, with the
+//!   clock pinned and `backoff` as a fixed base delay) and the expectations `processing_json`,
+//!   `ready_json` and the `raw_json` of a `deadlines` entry run `redis_layout.legacy_retry_delay`;
+//!   a row with a positive `release_delay` is a `skip` citing ADR-0044 (this SDK has no explicit
+//!   failure-delay option).
 //! * `results_json` runs every case of the three sections and, when `BQ_CONFORMANCE_RESULTS` names
 //!   a path, merges them into that `results.json` (the core runner writes its sections the same
 //!   way). Asking for the file needs a broker, as `BQ_REQUIRE_REDIS` does: a results file without the
@@ -21,7 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use babelqueue::results::{CaseResult, Results, manifest_case_ids};
 use babelqueue::{
-    App, DeadLetterSettler, Delivery, Envelope, HandlerError, ReleaseError, Releaser,
+    App, Backoff, DeadLetterSettler, Delivery, Envelope, HandlerError, ReleaseError, Releaser,
     TerminalDropEvent, Transport, UnknownUrnStrategy,
 };
 use babelqueue_redis::{Layout, Options, RedisTransport, delay_score, legacy_keys, zset_keys};
@@ -40,11 +45,10 @@ fn manifest() -> Value {
     serde_json::from_slice(&raw).expect("parse manifest.json")
 }
 
-fn redis_url() -> String {
-    std::env::var("REDIS_URL")
-        .ok()
-        .filter(|u| !u.is_empty())
-        .unwrap_or_else(|| "redis://127.0.0.1:6379/0".to_owned())
+/// The broker to test against. There is deliberately no default: a test that falls back to the
+/// well-known local port would touch whatever Redis another project runs there.
+fn redis_url() -> Option<String> {
+    std::env::var("REDIS_URL").ok().filter(|u| !u.is_empty())
 }
 
 fn require_redis() -> bool {
@@ -53,7 +57,9 @@ fn require_redis() -> bool {
 
 /// An admin connection to the broker, or the reason there is none.
 async fn admin() -> Result<MultiplexedConnection, String> {
-    let url = redis_url();
+    let Some(url) = redis_url() else {
+        return Err("REDIS_URL is not set (there is no default broker)".to_owned());
+    };
     let client = redis::Client::open(url.as_str()).map_err(|e| format!("bad REDIS_URL: {e}"))?;
     let connect = async {
         let mut conn = client.get_multiplexed_async_connection().await?;
@@ -90,9 +96,22 @@ fn case_name(case: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The prefix of a "violation" that is really a skip: a case this SDK is not subject to (the manifest
+/// says which rows an SDK without a given option reports as `skip`), with the reason after it.
+const SKIP_PREFIX: &str = "SKIP: ";
+
+/// The skip reason of an outcome, when it is one.
+fn skip_reason(violations: &[String]) -> Option<&str> {
+    match violations {
+        [only] => only.strip_prefix(SKIP_PREFIX),
+        _ => None,
+    }
+}
+
 fn assert_clean(section: &str, outcomes: &Outcomes) {
     let failures: Vec<String> = outcomes
         .iter()
+        .filter(|(_, violations)| skip_reason(violations).is_none())
         .flat_map(|(id, violations)| violations.iter().map(move |v| format!("[{id}] {v}")))
         .collect();
     assert!(
@@ -161,9 +180,12 @@ async fn eval_redis(admin: &MultiplexedConnection) -> Outcomes {
     let mut violations = Vec::new();
     for (name, layout) in [("zset", Layout::Zset), ("legacy", Layout::Legacy)] {
         let queue = unique(&format!("bq-conformance-identity-{name}-"));
-        let transport = RedisTransport::connect_with(&redis_url(), Options::new().layout(layout))
-            .await
-            .expect("connect");
+        let transport = RedisTransport::connect_with(
+            &redis_url().expect("admin() connected"),
+            Options::new().layout(layout),
+        )
+        .await
+        .expect("connect");
         let mut cleanup = Cleanup::new(admin.clone(), &queue);
         cleanup.run().await;
         let outcome = async {
@@ -524,13 +546,21 @@ impl CaseRun {
                     let delivery = self.reservation(&label, step)?;
                     self.terminal(step, delivery).await?;
                 }
+                "retry" => {
+                    let delivery = self.reservation(&label, step)?;
+                    self.retry(step, delivery).await?;
+                }
                 other => return Err(format!("unknown op {other:?}")),
             }
             Ok(())
         }
         .await;
         if let Err(e) = result {
-            self.fail(&label, e);
+            if e.starts_with(SKIP_PREFIX) {
+                self.violations.push(e);
+            } else {
+                self.fail(&label, e);
+            }
             return;
         }
         let expect = step
@@ -549,18 +579,51 @@ impl CaseRun {
     /// the terminal-drop warnings it writes.
     async fn terminal(&mut self, step: &Value, delivery: Delivery) -> Result<(), String> {
         let body: Value = serde_json::from_slice(&delivery.body).map_err(|e| e.to_string())?;
-        let urn = body["job"].as_str().ok_or("terminal: body has no job")?;
         self.terminal_identity = (
             body["meta"]["id"].as_str().unwrap_or_default().to_owned(),
             body["trace_id"].as_str().unwrap_or_default().to_owned(),
         );
-        let cap = step["max_attempts"]
-            .as_u64()
-            .ok_or("terminal: max_attempts")?;
+        let app = self.consumer(step, &body, step["dead_letter"].as_bool().unwrap_or(false))?;
+        let sink = Arc::clone(&self.drops);
+        sink.lock().unwrap().clear();
+        let app = app.on_terminal_drop(move |event| sink.lock().unwrap().push(event.clone()));
+        app.process(delivery).await;
+        Ok(())
+    }
+
+    /// The `retry` op (1.14.0): the same real consumer path below the cap, with the clock pinned and
+    /// the case's `backoff` as a fixed base delay (multiplier 1, no jitter, no cap). Dead-lettering
+    /// stays at the default (on). This SDK has no explicit failure-delay option, so a row with a
+    /// positive `release_delay` is reported as a skip citing ADR-0044 (see the block description).
+    async fn retry(&mut self, step: &Value, delivery: Delivery) -> Result<(), String> {
+        if step["release_delay"].as_f64().is_some_and(|d| d > 0.0) {
+            return Err(format!(
+                "{SKIP_PREFIX}this SDK has no explicit failure/release delay option (ADR-0044)"
+            ));
+        }
+        let body: Value = serde_json::from_slice(&delivery.body).map_err(|e| e.to_string())?;
+        let mut app = self.consumer(step, &body, true)?;
+        if let Some(backoff) = step["backoff"].as_f64().filter(|b| *b > 0.0) {
+            app = app.backoff(Backoff::new(seconds(backoff)));
+        }
+        app.process(delivery).await;
+        Ok(())
+    }
+
+    /// An [`App`] on this case's transport with the step's attempt cap, the trigger's handler (or
+    /// strategy) and the releaser and dead-letter capabilities on.
+    fn consumer(
+        &self,
+        step: &Value,
+        body: &Value,
+        dead_letter: bool,
+    ) -> Result<App<RedisTransport>, String> {
+        let urn = body["job"].as_str().ok_or("step: body has no job")?;
+        let cap = step["max_attempts"].as_u64().ok_or("step: max_attempts")?;
         let mut app = App::new(self.transport.clone())
             .queue(self.queue.clone())
             .max_attempts(cap)
-            .dead_letter(step["dead_letter"].as_bool().unwrap_or(false))
+            .dead_letter(dead_letter)
             .with_releaser()
             .with_dead_letter_settler();
         match step["trigger"].as_str() {
@@ -572,17 +635,13 @@ impl CaseRun {
             Some("unknown_urn") => {
                 let strategy: UnknownUrnStrategy = step["on_unknown_urn"]
                     .as_str()
-                    .ok_or("terminal: on_unknown_urn")?
+                    .ok_or("step: on_unknown_urn")?
                     .parse()?;
                 app = app.unknown_urn_strategy(strategy);
             }
-            other => return Err(format!("terminal: unknown trigger {other:?}")),
+            other => return Err(format!("step: unknown trigger {other:?}")),
         }
-        let sink = Arc::clone(&self.drops);
-        sink.lock().unwrap().clear();
-        let app = app.on_terminal_drop(move |event| sink.lock().unwrap().push(event.clone()));
-        app.process(delivery).await;
-        Ok(())
+        Ok(app)
     }
 
     /// `expect.logged`: exactly one captured warning, with the reason and the body's identity.
@@ -659,6 +718,14 @@ impl CaseRun {
                 let got = self.lrange(&legacy.processing).await;
                 self.assert_list(label, "processing", &got, &strings(want));
             }
+            "processing_json" => {
+                let got = self.lrange(&legacy.processing).await;
+                self.assert_json_list(label, "processing_json", &got, want);
+            }
+            "ready_json" => {
+                let got = self.lrange(&self.ready_key()).await;
+                self.assert_json_list(label, "ready_json", &got, want);
+            }
             "ready_generate" => {
                 let template = want["member"].as_str().expect("member");
                 let members: Vec<String> = (0..want["count"].as_u64().expect("count"))
@@ -725,6 +792,22 @@ impl CaseRun {
                 }
             }
             other => self.fail(label, format!("unsupported expect key {other:?}")),
+        }
+    }
+
+    /// Compares a list with the expected bodies as parsed JSON, in list order.
+    fn assert_json_list(&mut self, label: &str, name: &str, got: &[Vec<u8>], want: &Value) {
+        let want = want.as_array().expect("json list expectation");
+        let parsed: Vec<Option<Value>> =
+            got.iter().map(|m| serde_json::from_slice(m).ok()).collect();
+        let same = parsed.len() == want.len()
+            && parsed.iter().zip(want).all(|(g, w)| g.as_ref() == Some(w));
+        if !same {
+            let text: Vec<String> = got
+                .iter()
+                .map(|m| String::from_utf8_lossy(m).into_owned())
+                .collect();
+            self.fail(label, format!("{name} = {text:?}, want {want:?}"));
         }
     }
 
@@ -809,6 +892,11 @@ fn member_matches(entry: &Value, member: &[u8], deadlines: bool) -> bool {
             Some(t) => t.as_bytes() == token,
             None => false,
         };
+        if let Some(expected) = entry.get("raw_json") {
+            return token_ok
+                && serde_json::from_slice::<Value>(&member[33..])
+                    .is_ok_and(|actual| &actual == expected);
+        }
         return token_ok && entry["raw"].as_str().map(str::as_bytes) == Some(&member[33..]);
     }
     for key in ["member_json", "body_json"] {
@@ -844,10 +932,12 @@ async fn run_case(admin: &MultiplexedConnection, case: &Value) -> Vec<String> {
     {
         options = options.migration_batch_size(n.try_into().expect("batch size is non-zero"));
     }
-    let transport = match RedisTransport::connect_with(&redis_url(), options).await {
-        Ok(t) => t,
-        Err(e) => return vec![format!("connect: {e}")],
-    };
+    let transport =
+        match RedisTransport::connect_with(&redis_url().expect("admin() connected"), options).await
+        {
+            Ok(t) => t,
+            Err(e) => return vec![format!("connect: {e}")],
+        };
     let mut run = CaseRun {
         admin: admin.clone(),
         transport,
@@ -984,7 +1074,9 @@ async fn results_json() {
             ));
         }
         for (id, violations) in outcomes {
-            let result = if violations.is_empty() {
+            let result = if let Some(why) = skip_reason(&violations) {
+                CaseResult::skip(why)
+            } else if violations.is_empty() {
                 CaseResult::pass()
             } else {
                 problems.push(format!(

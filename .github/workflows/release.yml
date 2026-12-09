@@ -1,13 +1,17 @@
 name: Release
 
-# A `v*` tag publishes `babelqueue` (the core); a `redis/v*` tag publishes `babelqueue-redis` (the
-# same prefix scheme as babelqueue-go). `babelqueue-redis` depends on the core by version, so the
-# core must be on crates.io first: the publish job of a `redis/v*` run waits (up to 15 minutes) for
-# that core version before publishing, so pushing both tags together is safe, and pushing the core
-# tag first is still the clean order.
+# A `v*` tag publishes `babelqueue` (the core); a `redis/v*` tag publishes `babelqueue-redis`, a
+# `rabbitmq/v*` tag publishes `babelqueue-rabbitmq` and a `kafka/v*` tag publishes
+# `babelqueue-kafka` (the same prefix scheme as babelqueue-go). The transport crates depend on the
+# core by version, so the core must be on crates.io first: the publish job of a transport tag run
+# waits (up to 15 minutes) for that core version before publishing, so pushing the tags together is
+# safe, and pushing the core tag first is still the clean order.
 #
 # The first release of each crate is made by hand with a token (crates.io trusted publishing can
-# only be configured for a crate that exists). The publish step below asks crates.io whether the tag's
+# only be configured for a crate that exists): `babelqueue-kafka` 0.1.0 is the next one (after
+# `babelqueue-rabbitmq` 0.1.0), so the order is `cargo publish -p babelqueue-kafka` by hand ->
+# trusted publisher registration (this workflow file, environment `crates-io`) -> `kafka/v0.1.0`
+# tag push. The publish step below asks crates.io whether the tag's
 # version is already there and, if so, skips `cargo publish` and still creates the GitHub release
 # with the results.json asset, so the order "manual `cargo publish` -> trusted publisher
 # registration -> tag push" works without a failed run.
@@ -19,6 +23,8 @@ on:
     tags:
       - "v*"        # babelqueue (core)
       - "redis/v*"  # babelqueue-redis
+      - "rabbitmq/v*"  # babelqueue-rabbitmq
+      - "kafka/v*"  # babelqueue-kafka
   workflow_dispatch:
 
 concurrency:
@@ -32,7 +38,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   # The conformance suite release this repo is vendored from and must report against.
-  BQ_CONFORMANCE_VERSION: "1.13.0"
+  BQ_CONFORMANCE_VERSION: "1.14.0"
   # sha256 of that release's fetch.sh: the script runs on the runner, so it is pinned rather than
   # trusted from a mutable tag. Bump together with BQ_CONFORMANCE_VERSION (and ci.yml).
   BQ_FETCH_SH_SHA256: 8bb6ba567b288fb0ac71a70fd17041b2503df119e01998d76fdad372570bf849
@@ -53,8 +59,10 @@ jobs:
     outputs:
       crate: ${{ steps.target.outputs.crate }}
       version: ${{ steps.target.outputs.version }}
-    # A Redis broker for the published results.json: the redis conformance sections and the live
-    # tests must run (BQ_REQUIRE_REDIS makes a missing broker fail), as in ci.yml.
+    # A Redis, a RabbitMQ and a Kafka broker for the published results.json: the redis, rabbitmq
+    # and kafka conformance sections and the live tests must run (BQ_REQUIRE_REDIS /
+    # BQ_REQUIRE_RABBITMQ / BQ_REQUIRE_KAFKA make a missing broker fail), as in ci.yml. Kafka is
+    # started by a step: its advertised listener must name the host port the tests use.
     services:
       redis:
         image: redis:7
@@ -63,9 +71,19 @@ jobs:
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 5s --health-timeout 3s --health-retries 5
+      rabbitmq:
+        image: rabbitmq:3
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s --health-timeout 10s --health-retries 10
     env:
       REDIS_URL: redis://localhost:6379/0
       BQ_REQUIRE_REDIS: "1"
+      RABBITMQ_URL: amqp://guest:guest@localhost:5672/%2f
+      BQ_REQUIRE_RABBITMQ: "1"
+      BQ_REQUIRE_KAFKA: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -73,6 +91,31 @@ jobs:
       - name: Install stable toolchain
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      - name: Start Kafka
+        run: |
+          set -euo pipefail
+          port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+          docker run -d --name kafka -p "127.0.0.1:${port}:9092" \
+            -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
+            -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 \
+            -e KAFKA_ADVERTISED_LISTENERS="PLAINTEXT://127.0.0.1:${port}" \
+            -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+            -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
+            -e KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT \
+            -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
+            -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+            -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+            -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
+            -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
+            apache/kafka:3.9.0
+          echo "KAFKA_BROKERS=127.0.0.1:${port}" >> "$GITHUB_ENV"
+          for _ in $(seq 1 60); do
+            if docker logs kafka 2>&1 | grep -q "Kafka Server started"; then exit 0; fi
+            sleep 2
+          done
+          docker logs kafka >&2
+          echo "Kafka did not start" >&2
+          exit 1
 
       # The tag decides the crate; the manifest decides the version, and they must agree. A tag
       # that matches no crate, or a version the manifest does not carry, stops the release here.
@@ -85,6 +128,8 @@ jobs:
           set -euo pipefail
           case "$REF_NAME" in
             redis/v*) crate=babelqueue-redis; version="${REF_NAME#redis/v}" ;;
+            rabbitmq/v*) crate=babelqueue-rabbitmq; version="${REF_NAME#rabbitmq/v}" ;;
+            kafka/v*) crate=babelqueue-kafka; version="${REF_NAME#kafka/v}" ;;
             v*)       crate=babelqueue;       version="${REF_NAME#v}" ;;
             *)        echo "release: tag '$REF_NAME' maps to no crate" >&2; exit 1 ;;
           esac
@@ -112,8 +157,9 @@ jobs:
           echo "${BQ_FETCH_SH_SHA256}  $RUNNER_TEMP/fetch.sh" | sha256sum -c -
           bash "$RUNNER_TEMP/fetch.sh" --check "$BQ_CONFORMANCE_VERSION" testdata/conformance
 
+      # The Kafka crate is tested below, built the default way (see ci.yml).
       - name: Test the workspace
-        run: cargo test --workspace --all-features --locked
+        run: cargo test --workspace --all-features --locked --exclude babelqueue-kafka
 
       # Each crate with a conformance runner writes the sections it ran to a file of its own;
       # merge-conformance-results.py joins them and derives `bindings` from the crates in the tree.
@@ -125,10 +171,19 @@ jobs:
         run: cargo test -p babelqueue-redis --all-features --locked --test conformance
         env:
           BQ_CONFORMANCE_RESULTS: ${{ runner.temp }}/results/redis.json
+      - name: RabbitMQ conformance (partial results)
+        run: cargo test -p babelqueue-rabbitmq --all-features --locked --test conformance
+        env:
+          BQ_CONFORMANCE_RESULTS: ${{ runner.temp }}/results/rabbitmq.json
+      - name: Kafka tests, live and conformance (partial results)
+        run: cargo test -p babelqueue-kafka --locked
+        env:
+          BQ_CONFORMANCE_RESULTS: ${{ runner.temp }}/results/kafka.json
       - name: Merge results.json (ADR-0032)
         run: |
           python3 scripts/merge-conformance-results.py "$RUNNER_TEMP/results.json" \
-            "$RUNNER_TEMP/results/core.json" "$RUNNER_TEMP/results/redis.json"
+            "$RUNNER_TEMP/results/core.json" "$RUNNER_TEMP/results/redis.json" \
+            "$RUNNER_TEMP/results/rabbitmq.json" "$RUNNER_TEMP/results/kafka.json"
       # Schema-valid, no `fail`, bindings derived from the crates in the tree, and every in-scope
       # section and case present: a crate without its sections breaks the release.
       - name: Validate results.json
@@ -140,11 +195,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/release-assets"
           cp "$RUNNER_TEMP/results.json" "$RUNNER_TEMP/release-assets/results.json"
 
-      # Both crates in one call: `babelqueue-redis` depends on the core by version, and the core is
-      # not on crates.io yet before its first release, so cargo verifies them together (the core is
-      # taken from the same run). A single `-p babelqueue-redis` dry run cannot resolve it then.
-      - name: Publish dry run (both crates)
-        run: cargo publish --dry-run -p babelqueue -p babelqueue-redis --locked
+      # All crates in one call: the transport crates depend on the core by version, and a new core
+      # version is not on crates.io yet, so cargo verifies them together (the core is taken from the
+      # same run). A single `-p <transport>` dry run cannot resolve it then.
+      - name: Publish dry run (all crates)
+        run: cargo publish --dry-run -p babelqueue -p babelqueue-redis -p babelqueue-rabbitmq -p babelqueue-kafka --locked
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -194,22 +249,22 @@ jobs:
             *)   echo "crates.io answered HTTP $code for $CRATE $VERSION" >&2; exit 1 ;;
           esac
 
-      # `babelqueue-redis` resolves `babelqueue` from crates.io at publish time, by the version
+      # A transport crate resolves `babelqueue` from crates.io at publish time, by the version
       # requirement in its own manifest (not by the workspace version). Wait for the lowest version
-      # that requirement names: when both tags are pushed at once the core run may still be
-      # publishing. A redis-only release whose requirement an already-published core satisfies (say
-      # `0.1.0` while the workspace is 0.1.1) therefore needs no new core release. Bounded.
-      - name: Wait for the core version on crates.io (redis tag only)
-        if: ${{ steps.published.outputs.exists == 'false' && env.CRATE == 'babelqueue-redis' }}
+      # that requirement names: when the tags are pushed at once the core run may still be
+      # publishing. A transport-only release whose requirement an already-published core satisfies
+      # (say `0.1.0` while the workspace is 0.1.1) therefore needs no new core release. Bounded.
+      - name: Wait for the core version on crates.io (transport tags only)
+        if: ${{ steps.published.outputs.exists == 'false' && env.CRATE != 'babelqueue' }}
         run: |
           set -euo pipefail
           # cargo metadata normalizes `version = "0.1.0"` to the requirement "^0.1.0"; strip the
           # operator and keep the version it names (^, ~, = and >= all name their lowest version).
           req="$(cargo metadata --no-deps --format-version 1 --locked \
-            | jq -r '.packages[] | select(.name == "babelqueue-redis") | .dependencies[] | select(.name == "babelqueue") | .req')"
+            | jq -r --arg c "$CRATE" '.packages[] | select(.name == $c) | .dependencies[] | select(.name == "babelqueue") | .req')"
           core="$(printf '%s' "$req" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?' | head -n1 || true)"
-          [ -n "$core" ] || { echo "release: no babelqueue version found in the requirement '$req' of babelqueue-redis" >&2; exit 1; }
-          echo "babelqueue-redis requires babelqueue $req; waiting for $core"
+          [ -n "$core" ] || { echo "release: no babelqueue version found in the requirement '$req' of $CRATE" >&2; exit 1; }
+          echo "$CRATE requires babelqueue $req; waiting for $core"
           for attempt in $(seq 1 45); do
             code="$(curl -sS -o /dev/null -w '%{http_code}' \
               -A "babelqueue-rust-release (https://github.com/BabelQueue/babelqueue-rust)" \

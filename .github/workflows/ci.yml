@@ -13,9 +13,10 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   # The conformance suite release this repo is vendored from and must report against.
-  BQ_CONFORMANCE_VERSION: "1.13.0"
+  BQ_CONFORMANCE_VERSION: "1.14.0"
   # sha256 of that release's fetch.sh: the script runs on the runner, so it is pinned rather than
-  # trusted from a mutable tag. Bump together with BQ_CONFORMANCE_VERSION.
+  # trusted from a mutable tag. Bump together with BQ_CONFORMANCE_VERSION (fetch.sh is unchanged
+  # since 1.5.0, so 1.14.0 carries the same hash).
   BQ_FETCH_SH_SHA256: 8bb6ba567b288fb0ac71a70fd17041b2503df119e01998d76fdad372570bf849
 
 # Third-party actions are pinned to a commit SHA (supply chain, ADR-0041 D7).
@@ -45,15 +46,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The whole workspace on stable. No broker here: the live Redis tests skip (the `redis` job
-          # runs them with a broker and BQ_REQUIRE_REDIS).
+          # The whole workspace on stable. No broker here: the live Redis and RabbitMQ tests skip (the
+          # `brokers` job runs them with brokers and BQ_REQUIRE_REDIS / BQ_REQUIRE_RABBITMQ). The
+          # Kafka crate is left to the `brokers` job, which builds it the default way (librdkafka
+          # from its bundled sources, linked statically) against a broker; its `--all-features`
+          # build (`cmake-build`, `ssl-vendored`) is the `lint` job's.
           - name: stable
             toolchain: stable
             manifest: Cargo.toml
-            command: cargo test --workspace --all-features --locked
+            command: cargo test --workspace --all-features --locked --exclude babelqueue-kafka
           # Each crate on its own floor: `msrv` resolves to the `rust-version` of the manifest. The
-          # core stays at the workspace floor; `babelqueue-redis` sets a higher one (the `redis`
-          # crate's), so its leg builds it, tests included, without running them against a broker.
+          # core stays at the workspace floor; `babelqueue-redis` and `babelqueue-rabbitmq` set a
+          # higher one (the `redis` and `lapin` crates'), so their legs build them, tests included,
+          # without running them against a broker. `babelqueue-kafka` is at the workspace floor
+          # (measured, `rdkafka` declares 1.74); its leg builds the default way (C and C++ compilers
+          # and GNU make are on the runner).
           - name: msrv core
             toolchain: msrv
             manifest: Cargo.toml
@@ -62,6 +69,14 @@ jobs:
             toolchain: msrv
             manifest: crates/babelqueue-redis/Cargo.toml
             command: cargo test -p babelqueue-redis --all-features --locked --no-run
+          - name: msrv rabbitmq
+            toolchain: msrv
+            manifest: crates/babelqueue-rabbitmq/Cargo.toml
+            command: cargo test -p babelqueue-rabbitmq --all-features --locked --no-run
+          - name: msrv kafka
+            toolchain: msrv
+            manifest: crates/babelqueue-kafka/Cargo.toml
+            command: cargo test -p babelqueue-kafka --locked --no-run
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Resolve toolchain
@@ -81,11 +96,13 @@ jobs:
           key: ${{ matrix.name }}
       - run: ${{ matrix.command }}
 
-  redis:
-    name: Redis (live broker) and results.json
+  brokers:
+    name: Live brokers (Redis, RabbitMQ, Kafka) and results.json
     runs-on: ubuntu-latest
-    # The redis conformance sections and the live tests need a real broker: BQ_REQUIRE_REDIS makes a
-    # missing one fail instead of letting the cases skip (broker-bindings section 1, runner contract).
+    # The redis, rabbitmq and kafka conformance sections and the live tests need real brokers:
+    # BQ_REQUIRE_REDIS, BQ_REQUIRE_RABBITMQ and BQ_REQUIRE_KAFKA make a missing one fail instead of
+    # letting the cases skip (broker-bindings sections 1, 2 and 6, runner contract). Kafka is started
+    # by a step, not as a service: its advertised listener must name the host port the tests use.
     services:
       redis:
         image: redis:7
@@ -94,14 +111,51 @@ jobs:
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 5s --health-timeout 3s --health-retries 5
+      rabbitmq:
+        image: rabbitmq:3
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s --health-timeout 10s --health-retries 10
     env:
       REDIS_URL: redis://localhost:6379/0
       BQ_REQUIRE_REDIS: "1"
+      RABBITMQ_URL: amqp://guest:guest@localhost:5672/%2f
+      BQ_REQUIRE_RABBITMQ: "1"
+      BQ_REQUIRE_KAFKA: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Install stable toolchain
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      # A single-node KRaft broker on a free host port; KAFKA_BROKERS names it for the tests (they
+      # have no default, so they never reach for a broker that happens to be on 9092).
+      - name: Start Kafka
+        run: |
+          set -euo pipefail
+          port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+          docker run -d --name kafka -p "127.0.0.1:${port}:9092" \
+            -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
+            -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 \
+            -e KAFKA_ADVERTISED_LISTENERS="PLAINTEXT://127.0.0.1:${port}" \
+            -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+            -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
+            -e KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT \
+            -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
+            -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 \
+            -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+            -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 \
+            -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
+            apache/kafka:3.9.0
+          echo "KAFKA_BROKERS=127.0.0.1:${port}" >> "$GITHUB_ENV"
+          for _ in $(seq 1 60); do
+            if docker logs kafka 2>&1 | grep -q "Kafka Server started"; then exit 0; fi
+            sleep 2
+          done
+          docker logs kafka >&2
+          echo "Kafka did not start" >&2
+          exit 1
       # Every crate with a conformance runner writes the sections it ran to a file of its own
       # (BQ_CONFORMANCE_RESULTS); merge-conformance-results.py joins them and derives `bindings`
       # from the crates in the tree.
@@ -113,10 +167,20 @@ jobs:
         run: cargo test -p babelqueue-redis --all-features --locked
         env:
           BQ_CONFORMANCE_RESULTS: ${{ runner.temp }}/results/redis.json
+      - name: RabbitMQ tests, live and conformance (partial results)
+        run: cargo test -p babelqueue-rabbitmq --all-features --locked
+        env:
+          BQ_CONFORMANCE_RESULTS: ${{ runner.temp }}/results/rabbitmq.json
+      # The default build: librdkafka from the sources bundled in rdkafka-sys, linked statically.
+      - name: Kafka tests, live and conformance (partial results)
+        run: cargo test -p babelqueue-kafka --locked
+        env:
+          BQ_CONFORMANCE_RESULTS: ${{ runner.temp }}/results/kafka.json
       - name: Merge results.json (ADR-0032)
         run: |
           python3 scripts/merge-conformance-results.py "$RUNNER_TEMP/results.json" \
-            "$RUNNER_TEMP/results/core.json" "$RUNNER_TEMP/results/redis.json"
+            "$RUNNER_TEMP/results/core.json" "$RUNNER_TEMP/results/redis.json" \
+            "$RUNNER_TEMP/results/rabbitmq.json" "$RUNNER_TEMP/results/kafka.json"
       # Schema-valid, no `fail`, bindings derived from the crates in the tree, and every in-scope
       # section and case present: a transport crate without its sections breaks CI.
       - name: Validate results.json
@@ -152,7 +216,7 @@ jobs:
   ci-green:
     name: CI green
     runs-on: ubuntu-latest
-    needs: [lint, test, redis, conformance, deny]
+    needs: [lint, test, brokers, conformance, deny]
     if: ${{ always() }}
     steps:
       - name: Fail if any required job did not pass

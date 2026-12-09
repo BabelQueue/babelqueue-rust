@@ -9,6 +9,105 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [kafka 0.1.0] - 2026-12-09
+
+`babelqueue-kafka` 0.1.0 makes its first release, with the tag `kafka/v0.1.0`. The workspace
+version (the core, `babelqueue-redis`) is unchanged; the wire envelope stays `schema_version: 1`.
+
+### Added
+
+- `babelqueue-kafka` 0.1.0 (broker-bindings section 6, ADR-0046), on `rdkafka` 0.40.0 (librdkafka
+  2.16.0, built from the bundled sources and linked statically). This is the one crate with a C
+  dependency; it is opt-in, and the core and the other crates stay C-free. `KafkaTransport`:
+  the `bq-` record headers and `CreateTime` = `meta.created_at` on every publish, out-of-band
+  headers through `HeaderPublisher`, a consumer-group consumer with `enable.auto.commit=false`
+  (process-then-commit), `bq-attempts` as the authoritative attempt count, the `bq-schema-version`
+  gate (section 6.7), `Releaser` as the retry-tier republish (`<topic>.retry.<n>`,
+  `n = min(attempts, N - 1) + 1`) and, without tiers, the bounded in-place retry with a per-offset
+  delivery count (ADR-0044 decision 3), `DeadLetterSettler` writing `<topic>.dlq` with the key of
+  the consumed record and then committing, `publish_delayed` (smallest covering tier, never a
+  clamp), `declare_topics` and the `Reinjector` (re-inject consumer: pause and resume, wait out the
+  tier, write value and key byte for byte, commit after the write). Options: topic prefix, group,
+  client id, retry tiers (`DEFAULT_RETRY_TIERS`), produce timeout, any librdkafka setting through
+  `Options::set`. Features: `cmake-build`, `ssl`, `ssl-vendored` (off by default).
+- The Kafka conformance runner (`crates/babelqueue-kafka/tests/conformance.rs`): the `kafka`,
+  `backoff` and `kafka_poison` sections, each case offline on the records the transport builds and
+  live on what a broker really carries, plus live tests against a real broker.
+- CI: a Kafka broker started on a free host port in the `brokers` job, an MSRV leg for
+  `babelqueue-kafka`, the Kafka sections merged into `results.json`. Release: the `kafka/v*` tag.
+
+### Notes
+
+- Building `babelqueue-kafka` needs C and C++ compilers and GNU make; `cmake-build` needs CMake and
+  is the way on Windows (not tested in CI). MSRV 1.85 (the workspace floor), measured; `rdkafka`
+  declares 1.74 and its README 1.89.
+- The `kafka_poison` rows `meta.created_at negative`, `meta.created_at negative zero` and
+  `attempts negative zero` are reported as `skip` with the reason: the manifest says `no_identity`,
+  the core decoder rejects a negative integer member and says `poison` (the same bodies are `poison`
+  in `identity_verdict`, which passes). The fate on Kafka is the same (DLQ, `reason: poison`) and the
+  live half checks it.
+- The core conformance runner classifies the `kafka`, `backoff` and `kafka_poison` sections as run
+  by `babelqueue-kafka`.
+
+## [0.3.0] - 2026-12-09
+
+The conformance suite moves to 1.14.0 (the notify token a poison pop consumes, and the counted,
+delayed retry of the Redis legacy layout) and the RabbitMQ transport lands as a crate of its own.
+The wire envelope stays `schema_version: 1`. `babelqueue` and `babelqueue-redis` are released at
+0.3.0 (no change to their public API); `babelqueue-rabbitmq` makes its first release, 0.1.0, with
+the tag `rabbitmq/v0.1.0`. The conformance suite is pinned to 1.14.0; its release is cut after this
+change lands, so `fetch.sh --check` reports 404 until then.
+
+### Added
+
+- `babelqueue-rabbitmq` 0.1.0 (broker-bindings section 2, AMQP 0-9-1, on the pure-Rust `lapin`
+  client, no C dependency): `RabbitMqTransport` with durable queues and an optional named exchange
+  (`direct` / `topic` / `fanout` / `x-delayed-message`) bound with routing key = queue name; the
+  contract properties (`type`, `correlation_id`, `message_id`, `timestamp`, `app_id`,
+  `content_type`, `content_encoding`, persistent delivery) and native-typed headers
+  (`x-schema-version`, `x-source-lang`, `x-attempts`) on every publish; out-of-band headers through
+  `HeaderPublisher` (a contract header wins a collision); `basic.get` with manual ack and a polling
+  wait; `Releaser` as republish-with-`attempts + 1`-then-ack, with `x-delay` through a delayed
+  exchange (`publish_delayed` without one is an error, a release without one is immediate); a lazy,
+  self-healing connection; `Delivery::delivery_count` from `x-attempts`. Opt-in `tls-rustls` feature
+  for `amqps://`. The DLQ-off terminal drop (ADR-0044) and poison (ADR-0035, ADR-0045) are the
+  core `App`'s, unchanged.
+- The RabbitMQ conformance runner (`crates/babelqueue-rabbitmq/tests/conformance.rs`): the
+  `rabbitmq` section, once offline on the properties the transport builds and once live on the
+  message a broker really delivers, plus live tests against a real broker.
+- The Redis conformance runner executes the `retry` op and the `processing_json` / `ready_json` /
+  `raw_json` expectations of `redis_layout.legacy_retry_delay`. The two rows with a positive
+  `release_delay` are reported as `skip` citing ADR-0044: this SDK has no explicit failure-delay
+  option.
+- CI: a RabbitMQ service container beside Redis (job `brokers`, renamed from `redis`), an MSRV leg
+  for `babelqueue-rabbitmq`, the `rabbitmq` section merged into `results.json`. Release: the
+  `rabbitmq/v*` tag.
+
+### Changed
+
+- **Behaviour change (core):** with dead-lettering off, a body that does not decode (poison) and that
+  the transport cannot release (no `Releaser`, or `ReleaseError::Unsupported`, as RabbitMQ answers
+  for a body it cannot re-encode with a counter) is dropped at once with `reason=dead_letter_disabled`
+  (error-handling section 6.1, broker-bindings section 2.5), not `reason=exhausted` after a single
+  delivery. `exhausted` remains for a poison body released in place until `max_attempts` is reached.
+  Transport-flagged poison (Redis) is unchanged: it is still dead-lettered raw.
+- The Redis live tests and conformance runner no longer fall back to `redis://127.0.0.1:6379/0`
+  when `REDIS_URL` is unset: without it the broker-bound cases skip (with `BQ_REQUIRE_REDIS` they
+  fail), so a bare `cargo test` cannot touch an unrelated Redis on the well-known port. The RabbitMQ
+  tests behave the same with `RABBITMQ_URL`.
+- The vendored conformance 1.14.0 `manifest.json` carries the corrected `rabbitmq.description` (the
+  Laravel driver's republish bumps only the `x-attempts` header, not the body's `attempts`).
+- The core conformance runner classifies the `rabbitmq` section as run by
+  `crates/babelqueue-rabbitmq/tests/conformance.rs` (it was a skip).
+- Conformance pin 1.13.0 -> 1.14.0. The Redis `pcall_poison` cases now expect `notify: 0`; the
+  zset reserve script already consumed the token, so no transport change was needed.
+- `deny.toml` allows `CDLA-Permissive-2.0` (`webpki-root-certs`, reached through the opt-in
+  `tls-rustls` feature of `babelqueue-rabbitmq`).
+- `Cargo.lock`: `serde` / `serde_core` / `serde_derive` 1.0.229 -> 1.0.230 (1.0.229 is yanked),
+  `serde_json` 1.0.154 -> 1.0.157 (RUSTSEC-2026-0649, -0650, -0659) and `time` 0.3.45 -> 0.3.55
+  (RUSTSEC-2026-0009, reached only through the `tls-rustls` feature) so that `cargo deny check`
+  passes. No `Cargo.toml` requirement changed.
+
 ## [0.2.0] - 2026-12-05
 
 DLQ-off terminal drop (ADR-0044, ACTION_PLAN X-29) and the lone-surrogate conformance rows

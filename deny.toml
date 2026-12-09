@@ -21,6 +21,10 @@ allow = [
     "Zlib",
     # Boost Software License: OSI approved and permissive; `xxhash-rust`, a dependency of `redis`.
     "BSL-1.0",
+    # Community Data License Agreement, permissive variant: the license of `webpki-root-certs` (the
+    # Mozilla CA bundle as data), reached only through the opt-in `tls-rustls` feature of
+    # `babelqueue-rabbitmq` (lapin -> rustls-platform-verifier).
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
 

@@ -16,11 +16,11 @@ categories.workspace = true
 
 [features]
 default = []
-# TLS for `rediss://` URLs, through rustls (no C toolchain).
+# TLS for `rediss://` URLs, through rustls (no OpenSSL; its crypto backend still compiles a small C/assembly part).
 tls-rustls = ["redis/tokio-rustls-comp"]
 
 [dependencies]
-babelqueue = { version = "0.2.0", path = "../babelqueue" }
+babelqueue = { version = "0.3.0", path = "../babelqueue" }
 getrandom.workspace = true
 serde_json.workspace = true
 redis = { version = "1.8", default-features = false, features = ["tokio-comp", "connection-manager", "script"] }
