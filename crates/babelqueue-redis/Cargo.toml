@@ -16,7 +16,7 @@ categories.workspace = true
 
 [features]
 default = []
-# TLS for `rediss://` URLs, through rustls (no C toolchain).
+# TLS for `rediss://` URLs, through rustls (no OpenSSL; its crypto backend still compiles a small C/assembly part).
 tls-rustls = ["redis/tokio-rustls-comp"]
 
 [dependencies]
