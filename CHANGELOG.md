@@ -9,6 +9,8 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [kafka 0.1.0] - 2026-12-09
+
 `babelqueue-kafka` 0.1.0 makes its first release, with the tag `kafka/v0.1.0`. The workspace
 version (the core, `babelqueue-redis`) is unchanged; the wire envelope stays `schema_version: 1`.
 
