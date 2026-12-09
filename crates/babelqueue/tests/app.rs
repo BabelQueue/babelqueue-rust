@@ -782,6 +782,46 @@ fn poison_without_a_dead_letter_queue_is_released_in_place_while_attempts_remain
 }
 
 #[test]
+fn poison_a_transport_cannot_release_is_dead_letter_disabled_not_exhausted() {
+    // Attempts remain (delivery 1 of 3) but the release answers `Unsupported`: the drop is logged
+    // as `dead_letter_disabled`, once, and the message is acknowledged.
+    let spy = Spy::new();
+    *spy.release_mode.lock().unwrap() = ReleaseMode::Unsupported;
+    let log: Arc<Mutex<Vec<TerminalDropEvent>>> = Arc::default();
+    let sink = Arc::clone(&log);
+    let app = App::new(spy)
+        .queue("orders")
+        .max_attempts(3)
+        .with_releaser()
+        .on_terminal_drop(move |e| sink.lock().unwrap().push(e.clone()));
+    app.transport().put("orders", b"garbage");
+    block_on(app.drain("orders", 0)).unwrap();
+    assert_eq!(app.transport().acks.load(SeqCst), 1);
+    assert!(app.transport().releases.lock().unwrap().is_empty());
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(log[0].reason, TerminalDropReason::DeadLetterDisabled);
+
+    // Out of attempts the reason stays `exhausted`, whatever the release would have said.
+    let spy = Spy::new();
+    spy.delivery_counts
+        .lock()
+        .unwrap()
+        .insert("orders".into(), 3);
+    *spy.release_mode.lock().unwrap() = ReleaseMode::Unsupported;
+    let log: Arc<Mutex<Vec<TerminalDropEvent>>> = Arc::default();
+    let sink = Arc::clone(&log);
+    let app = App::new(spy)
+        .queue("orders")
+        .max_attempts(3)
+        .with_releaser()
+        .on_terminal_drop(move |e| sink.lock().unwrap().push(e.clone()));
+    app.transport().put("orders", b"garbage");
+    block_on(app.drain("orders", 0)).unwrap();
+    assert_eq!(log.lock().unwrap()[0].reason, TerminalDropReason::Exhausted);
+}
+
+#[test]
 fn a_blank_route_override_is_no_override_and_follows_the_strategy() {
     struct BlankRoute(InMemoryTransport);
     impl Transport for BlankRoute {
@@ -1344,7 +1384,9 @@ fn a_poison_body_with_dead_lettering_off_is_dropped_and_logged_at_the_cap() {
     assert_eq!(app.transport().size("orders.dlq"), 0);
     let log = log.lock().unwrap();
     assert_eq!(log.len(), 1);
-    assert_eq!(log[0].reason, TerminalDropReason::Exhausted);
+    // No `Releaser` on the in-memory transport: nothing could retry the body, so the drop is the
+    // contract's `dead_letter_disabled`, not an exhausted retry.
+    assert_eq!(log[0].reason, TerminalDropReason::DeadLetterDisabled);
     assert!(log[0].meta_id.is_empty() && log[0].trace_id.is_empty());
     assert_eq!(log[0].queue, "orders");
 }

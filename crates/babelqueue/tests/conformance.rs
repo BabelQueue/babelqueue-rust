@@ -1197,7 +1197,6 @@ enum Status {
 
 fn classify(section: &str) -> Option<Status> {
     use Status::{Elsewhere, Pass, Skip};
-    const BROKER: &str = "broker binding outside the Rust MVP (Redis only)";
     if core_runner(section).is_some() {
         return Some(Pass);
     }
@@ -1216,7 +1215,7 @@ fn classify(section: &str) -> Option<Status> {
             Skip("Kafka binding: no Rust transport in 0.1 (ADR-0041 decision 5)")
         }
         "artemis" | "version_gate_artemis" => Skip("Artemis binding: no Rust transport in 0.1"),
-        "rabbitmq" => Skip(BROKER),
+        "rabbitmq" => Elsewhere("crates/babelqueue-rabbitmq/tests/conformance.rs"),
         "traceparent" | "span-shape" | "trace-id" | "metrics" => {
             Skip("OpenTelemetry (babelqueue-otel, first MINOR; ADR-0041 decision 6)")
         }

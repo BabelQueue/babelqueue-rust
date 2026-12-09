@@ -867,7 +867,8 @@ impl<T: Transport> App<T> {
     /// bytes preserved; `Delete` drops it. With dead-lettering off there is nowhere to put it (not
     /// even under [`UnknownUrnStrategy::DeadLetter`], which then drops with a warning, ADR-0044): it
     /// is released in place while the broker's delivery count stays under `max_attempts` (on a
-    /// [`Releaser`]), then dropped with a warning.
+    /// [`Releaser`]), then dropped with a warning (`exhausted`). A transport that cannot release it
+    /// (no `Releaser`, or [`ReleaseError::Unsupported`]) drops it at once with `dead_letter_disabled`.
     async fn route_poison(&self, delivery: &Delivery, cause: FailureCause) {
         if self.unknown_urn == UnknownUrnStrategy::Delete {
             self.ack(delivery).await;
@@ -890,11 +891,24 @@ impl<T: Transport> App<T> {
             return;
         }
         let seen = delivery.delivery_count.max(1);
-        if seen < self.max_attempts
-            && self
+        if seen < self.max_attempts {
+            if self
                 .release_for_retry(delivery, self.backoff.delay(seen))
                 .await
-        {
+            {
+                return;
+            }
+            // Attempts remain, but this transport cannot hand the body back (no `Releaser`, or a
+            // release that answers `Unsupported`, as a body that does not decode does on RabbitMQ):
+            // nothing can retry it and there is no DLQ to keep it in. That is the contract's
+            // `dead_letter_disabled` (error-handling section 6.1), not an exhausted retry.
+            self.terminal_drop(
+                delivery,
+                TerminalDropReason::DeadLetterDisabled,
+                (meta_id, trace_id),
+                counted,
+            )
+            .await;
             return;
         }
         self.terminal_drop(

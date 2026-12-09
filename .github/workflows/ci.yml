@@ -13,9 +13,10 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   # The conformance suite release this repo is vendored from and must report against.
-  BQ_CONFORMANCE_VERSION: "1.13.0"
+  BQ_CONFORMANCE_VERSION: "1.14.0"
   # sha256 of that release's fetch.sh: the script runs on the runner, so it is pinned rather than
-  # trusted from a mutable tag. Bump together with BQ_CONFORMANCE_VERSION.
+  # trusted from a mutable tag. Bump together with BQ_CONFORMANCE_VERSION (fetch.sh is unchanged
+  # since 1.5.0, so 1.14.0 carries the same hash).
   BQ_FETCH_SH_SHA256: 8bb6ba567b288fb0ac71a70fd17041b2503df119e01998d76fdad372570bf849
 
 # Third-party actions are pinned to a commit SHA (supply chain, ADR-0041 D7).
@@ -45,15 +46,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The whole workspace on stable. No broker here: the live Redis tests skip (the `redis` job
-          # runs them with a broker and BQ_REQUIRE_REDIS).
+          # The whole workspace on stable. No broker here: the live Redis and RabbitMQ tests skip (the
+          # `brokers` job runs them with brokers and BQ_REQUIRE_REDIS / BQ_REQUIRE_RABBITMQ).
           - name: stable
             toolchain: stable
             manifest: Cargo.toml
             command: cargo test --workspace --all-features --locked
           # Each crate on its own floor: `msrv` resolves to the `rust-version` of the manifest. The
-          # core stays at the workspace floor; `babelqueue-redis` sets a higher one (the `redis`
-          # crate's), so its leg builds it, tests included, without running them against a broker.
+          # core stays at the workspace floor; `babelqueue-redis` and `babelqueue-rabbitmq` set a
+          # higher one (the `redis` and `lapin` crates'), so their legs build them, tests included,
+          # without running them against a broker.
           - name: msrv core
             toolchain: msrv
             manifest: Cargo.toml
@@ -62,6 +64,10 @@ jobs:
             toolchain: msrv
             manifest: crates/babelqueue-redis/Cargo.toml
             command: cargo test -p babelqueue-redis --all-features --locked --no-run
+          - name: msrv rabbitmq
+            toolchain: msrv
+            manifest: crates/babelqueue-rabbitmq/Cargo.toml
+            command: cargo test -p babelqueue-rabbitmq --all-features --locked --no-run
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Resolve toolchain
@@ -81,11 +87,12 @@ jobs:
           key: ${{ matrix.name }}
       - run: ${{ matrix.command }}
 
-  redis:
-    name: Redis (live broker) and results.json
+  brokers:
+    name: Live brokers (Redis, RabbitMQ) and results.json
     runs-on: ubuntu-latest
-    # The redis conformance sections and the live tests need a real broker: BQ_REQUIRE_REDIS makes a
-    # missing one fail instead of letting the cases skip (broker-bindings section 1, runner contract).
+    # The redis and rabbitmq conformance sections and the live tests need real brokers:
+    # BQ_REQUIRE_REDIS and BQ_REQUIRE_RABBITMQ make a missing one fail instead of letting the cases
+    # skip (broker-bindings sections 1 and 2, runner contract).
     services:
       redis:
         image: redis:7
@@ -94,9 +101,18 @@ jobs:
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 5s --health-timeout 3s --health-retries 5
+      rabbitmq:
+        image: rabbitmq:3
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s --health-timeout 10s --health-retries 10
     env:
       REDIS_URL: redis://localhost:6379/0
       BQ_REQUIRE_REDIS: "1"
+      RABBITMQ_URL: amqp://guest:guest@localhost:5672/%2f
+      BQ_REQUIRE_RABBITMQ: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - name: Install stable toolchain
@@ -113,10 +129,15 @@ jobs:
         run: cargo test -p babelqueue-redis --all-features --locked
         env:
           BQ_CONFORMANCE_RESULTS: ${{ runner.temp }}/results/redis.json
+      - name: RabbitMQ tests, live and conformance (partial results)
+        run: cargo test -p babelqueue-rabbitmq --all-features --locked
+        env:
+          BQ_CONFORMANCE_RESULTS: ${{ runner.temp }}/results/rabbitmq.json
       - name: Merge results.json (ADR-0032)
         run: |
           python3 scripts/merge-conformance-results.py "$RUNNER_TEMP/results.json" \
-            "$RUNNER_TEMP/results/core.json" "$RUNNER_TEMP/results/redis.json"
+            "$RUNNER_TEMP/results/core.json" "$RUNNER_TEMP/results/redis.json" \
+            "$RUNNER_TEMP/results/rabbitmq.json"
       # Schema-valid, no `fail`, bindings derived from the crates in the tree, and every in-scope
       # section and case present: a transport crate without its sections breaks CI.
       - name: Validate results.json
@@ -152,7 +173,7 @@ jobs:
   ci-green:
     name: CI green
     runs-on: ubuntu-latest
-    needs: [lint, test, redis, conformance, deny]
+    needs: [lint, test, brokers, conformance, deny]
     if: ${{ always() }}
     steps:
       - name: Fail if any required job did not pass

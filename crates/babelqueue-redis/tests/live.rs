@@ -1,5 +1,5 @@
-//! Live tests of the Redis transport against a real Redis named by `REDIS_URL` (default
-//! `redis://127.0.0.1:6379/0`): the default layout, `App` round trips in both layouts, delays,
+//! Live tests of the Redis transport against a real Redis named by `REDIS_URL` (no default:
+//! without it the tests skip): the default layout, `App` round trips in both layouts, delays,
 //! `retry_after` recovery, poison, concurrent consumers, a blocking pop that wakes, and a
 //! connection that is killed and comes back.
 //!
@@ -22,15 +22,23 @@ use tokio::sync::RwLock;
 /// read side while it runs.
 static EXCLUSIVE: RwLock<()> = RwLock::const_new(());
 
-fn redis_url() -> String {
-    std::env::var("REDIS_URL")
-        .ok()
-        .filter(|u| !u.is_empty())
-        .unwrap_or_else(|| "redis://127.0.0.1:6379/0".to_owned())
+/// The broker to test against. There is deliberately no default: a test that falls back to the
+/// well-known local port would touch whatever Redis another project runs there.
+fn redis_url() -> Option<String> {
+    std::env::var("REDIS_URL").ok().filter(|u| !u.is_empty())
 }
 
 async fn admin() -> Option<MultiplexedConnection> {
-    let url = redis_url();
+    let Some(url) = redis_url() else {
+        assert!(
+            std::env::var("BQ_REQUIRE_REDIS").is_err(),
+            "BQ_REQUIRE_REDIS is set and REDIS_URL is not"
+        );
+        eprintln!(
+            "SKIPPED: REDIS_URL is not set (there is no default broker; set BQ_REQUIRE_REDIS to fail)"
+        );
+        return None;
+    };
     let connect = async {
         let client = redis::Client::open(url.as_str())?;
         let mut conn = client.get_multiplexed_async_connection().await?;
@@ -129,9 +137,12 @@ async fn lpop(conn: &mut MultiplexedConnection, key: &str) -> Option<Vec<u8>> {
 }
 
 async fn transport(layout: Layout, options: Options) -> RedisTransport {
-    RedisTransport::connect_with(&redis_url(), options.layout(layout))
-        .await
-        .expect("connect")
+    RedisTransport::connect_with(
+        &redis_url().expect("admin() connected"),
+        options.layout(layout),
+    )
+    .await
+    .expect("connect")
 }
 
 fn envelope(urn: &str, queue: &str) -> Vec<u8> {
@@ -168,7 +179,7 @@ async fn the_default_layout_is_zset() {
     let queue = unique("default");
     del(&mut admin, &queue).await;
     // Neither `Options` nor `connect` names a layout.
-    let transport = RedisTransport::connect(&redis_url())
+    let transport = RedisTransport::connect(&redis_url().expect("admin() connected"))
         .await
         .expect("connect");
     transport.publish(&queue, b"{}").await.expect("publish");
