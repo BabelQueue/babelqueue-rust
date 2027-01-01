@@ -1,6 +1,6 @@
 [package]
 name = "babelqueue"
-description = "BabelQueue core: the language-agnostic queue message envelope codec for Rust."
+description = "BabelQueue: cross-language queue jobs over one strict, versioned JSON envelope, no PHP serialize() — the Rust core: envelope codec, contracts, dead-letter helpers and App runtime, Rust 0.x preview."
 readme = "../../README.md"
 version.workspace = true
 edition.workspace = true

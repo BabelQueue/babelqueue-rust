@@ -9,6 +9,26 @@ The envelope wire format is versioned separately by `meta.schema_version`
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-29
+
+`babelqueue` and `babelqueue-redis` 0.3.1 (tags `v0.3.1` and `redis/v0.3.1`). PATCH. No source, public API or wire
+change; the envelope stays at `schema_version: 1`.
+
+### Changed
+
+- Metadata only: the crate descriptions, keywords and the README introduction use the canonical
+  BabelQueue wording.
+
+## [0.1.1] - 2026-12-29 (babelqueue-rabbitmq, babelqueue-kafka)
+
+`babelqueue-rabbitmq` and `babelqueue-kafka` 0.1.1 (tags `rabbitmq/v0.1.1` and `kafka/v0.1.1`).
+PATCH. No source, public API or wire change; the envelope stays at `schema_version: 1`.
+
+### Changed
+
+- Metadata only: the crate descriptions, keywords and the README introduction use the canonical
+  BabelQueue wording.
+
 ## [kafka 0.1.0] - 2026-12-09
 
 `babelqueue-kafka` 0.1.0 makes its first release, with the tag `kafka/v0.1.0`. The workspace

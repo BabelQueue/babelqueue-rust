@@ -1,6 +1,6 @@
 [package]
 name = "babelqueue-redis"
-description = "BabelQueue Redis transport (broker-bindings section 1) for Rust."
+description = "BabelQueue: cross-language queue jobs over one strict, versioned JSON envelope, no PHP serialize() — Redis transport, Rust 0.x preview."
 readme = "../../README.md"
 version.workspace = true
 edition.workspace = true
@@ -11,7 +11,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords.workspace = true
+keywords = ["babelqueue", "queue", "messaging", "polyglot", "redis"]
 categories.workspace = true
 
 [features]

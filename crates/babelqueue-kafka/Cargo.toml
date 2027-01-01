@@ -1,9 +1,9 @@
 [package]
 name = "babelqueue-kafka"
-description = "BabelQueue Apache Kafka transport (broker-bindings section 6) for Rust, on rdkafka (librdkafka)."
+description = "BabelQueue: cross-language queue jobs over one strict, versioned JSON envelope, no PHP serialize() — Apache Kafka transport, Rust 0.x preview."
 readme = "../../README.md"
 # The crate is versioned on its own (first release 0.1.0), apart from the core and the other transports.
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 # Verified on rustc 1.85.1 (the edition-2024 floor, so also the workspace's): `cargo check --lib` and
 # `cargo check --all-targets`. `rdkafka` declares 1.74 and its README says 1.89, so neither is
@@ -14,7 +14,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
-keywords = ["queue", "kafka", "librdkafka", "polyglot", "babelqueue"]
+keywords = ["babelqueue", "queue", "messaging", "polyglot", "kafka"]
 categories.workspace = true
 
 [features]
